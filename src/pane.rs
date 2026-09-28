@@ -2633,6 +2633,7 @@ impl PaneRuntime {
                 let _ = rt.block_on(exit_events.send(AppEvent::PaneDied {
                     pane_id,
                     exit_reason: crate::platform::ChildExitReason::Handoff,
+                    exit_status: None,
                 }));
                 debug!(pane = pane_id.raw(), "handoff PTY actor exiting");
             });
@@ -2734,6 +2735,7 @@ impl PaneRuntime {
         let detection_content_seq = Arc::new(AtomicU64::new(0));
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
+        let (reader_exit_tx, reader_exit_rx) = tokio::sync::oneshot::channel::<()>();
         {
             let child_pid = child_pid.clone();
             let child_wait_completed = child_wait_completed.clone();
@@ -2744,23 +2746,35 @@ impl PaneRuntime {
                 crate::logging::pane_spawned(pane_id.raw(), pid);
             }
             tokio::spawn(async move {
-                let exit_reason = match crate::pty::backend::wait_for_child(child).await {
-                    Ok(status) => {
-                        let exit_reason = crate::platform::classify_child_exit(&status);
-                        let status_text = format!("{status:?}");
-                        crate::logging::pane_exited(pane_id.raw(), &status_text);
-                        exit_reason
-                    }
-                    Err(e) => {
-                        crate::logging::pane_exit_failed(pane_id.raw(), &e.to_string());
-                        crate::platform::ChildExitReason::WaitFailed
-                    }
-                };
+                let (exit_reason, exit_status) =
+                    match crate::pty::backend::wait_for_child(child).await {
+                        Ok(status) => {
+                            let exit_reason = crate::platform::classify_child_exit(&status);
+                            let status_text = format!("{status:?}");
+                            crate::logging::pane_exited(pane_id.raw(), &status_text);
+                            let exit_status = if status.signal().is_some()
+                                || exit_reason == crate::platform::ChildExitReason::Interrupted
+                            {
+                                None
+                            } else {
+                                Some(status.exit_code())
+                            };
+                            (exit_reason, exit_status)
+                        }
+                        Err(e) => {
+                            crate::logging::pane_exit_failed(pane_id.raw(), &e.to_string());
+                            (crate::platform::ChildExitReason::WaitFailed, None)
+                        }
+                    };
                 child_wait_completed.store(true, Ordering::Release);
+                // Let the reader parse the child's last output before the server reads the screen
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(250), reader_exit_rx)
+                    .await;
                 if let Err(e) = events
                     .send(AppEvent::PaneDied {
                         pane_id,
                         exit_reason,
+                        exit_status,
                     })
                     .await
                 {
@@ -2830,6 +2844,9 @@ impl PaneRuntime {
                     terminal_responses: result.terminal_responses,
                 }
             });
+            let on_reader_exit = Box::new(move || {
+                let _ = reader_exit_tx.send(());
+            });
             PaneRuntimeIo::Actor(PtyIoActor::spawn(PtyIoActorConfig {
                 pane_id: pane_id.raw(),
                 #[cfg(unix)]
@@ -2838,7 +2855,7 @@ impl PaneRuntime {
                 master: spawned.master,
                 initially_quiesced: false,
                 on_read,
-                on_reader_exit: None,
+                on_reader_exit: Some(on_reader_exit),
             })?)
         };
 
