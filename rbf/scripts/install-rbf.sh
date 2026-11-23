@@ -311,6 +311,70 @@ ha_plan_cmux_row() {
   esac
 }
 
+# present | missing | nojq: whether ~/.claude/settings.json already holds the SessionStart entry,
+# as the launcher at $1 defines it
+ha_hook_state() {
+  command -v jq > /dev/null 2>&1 || { printf 'nojq'; return; }
+  if /bin/zsh -f -c '0=$1; eval "$(sed "/^case \\\$invoked in/,\$d" "$1")"; claude_hook_installed' \
+    ha "$1" > /dev/null 2>&1; then
+    printf 'present'
+  else
+    printf 'missing'
+  fi
+}
+
+# how many running Claude conversations have no usable account record; nothing when it can't tell
+# Its status is the launcher's: 4 when a session didn't answer, so the count may be short
+ha_accounts_count() {
+  local out rc
+  out="$(ha_launcher_run "$1" accounts --count 2> /dev/null)"
+  rc=$?
+  printf '%s' "$(printf '%s\n' "$out" | head -1)"
+  return $rc
+}
+
+# ha_launcher_run <launcher> <args...>: the launcher against the herdr this run names (HA_HERDR, when it has one),
+# with a short limit so a session that doesn't answer can't hold the install up
+ha_launcher_run() {
+  local launcher="$1"
+  shift
+  if [ -n "${HA_HERDR:-}" ]; then
+    HERDR_AGENT_TIMEOUT=3 HERDR_AGENT_HERDR="$HA_HERDR" "$launcher" "$@"
+  else
+    HERDR_AGENT_TIMEOUT=3 "$launcher" "$@"
+  fi
+}
+
+# the plan's rows for the Claude hook and the account question, before the plan's log row
+ha_plan_claude() {
+  ha_src_ok || return 0
+  local n launcher="$HA_SRC/bin/herdr-agent" HA_HERDR="${1:-}"
+  case "$(ha_hook_state "$launcher")" in
+    present) say "  claude hook    already in ~/.claude/settings.json" ;;
+    missing)
+      say "  claude hook    would add one SessionStart entry"
+      say "                 in ~/.claude/settings.json, backup first"
+      ;;
+  esac
+  [ "$HA_HERDR" = none ] && return 0
+  local crc
+  n="$(ha_accounts_count "$launcher")"
+  crc=$?
+  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  HA_PLAN_N="$n"
+  HA_PLAN_UNREADABLE=0
+  [ "$crc" = 4 ] && HA_PLAN_UNREADABLE=1
+  if [ "$n" = 1 ]; then
+    say "  accounts       would ask about 1 running conversation"
+  elif [ "$n" -gt 0 ]; then
+    say "  accounts       would ask about $n running conversations"
+  fi
+  if [ "$crc" = 4 ]; then
+    say "  accounts       no answer from some herdr sessions;"
+    say "                 their conversations can't be counted"
+  fi
+}
+
 # The herdr-agent sub-block of an install plan
 ha_plan_install() {
   if ! ha_src_ok; then
@@ -411,6 +475,13 @@ ha_interrupted_only() {
 # After herdr-agent is in, an interrupt leaves the restart entries unchecked
 ha_interrupted_installed() {
   say "⚠ interrupted; herdr-agent is installed, cmux restart entries not checked"
+  say "finish       herdr-agent accounts"
+  finish 3
+}
+
+# After the account question every step has run: an interrupt only cuts the summary short
+ha_interrupted_done() {
+  say "⚠ interrupted; herdr-agent is installed and every step finished"
   finish 3
 }
 
@@ -651,6 +722,86 @@ ha_cmux_restart() {
   return 1
 }
 
+# ha_claude_hook: add the guarded SessionStart entry to ~/.claude/settings.json through the installed
+# launcher. Sets HA_HOOK: ok | failed
+ha_claude_hook() {
+  HA_HOOK=ok
+  local out reason
+  if out="$("$HA_BIN" claude-hook 2>&1)"; then
+    log_line "herdr-agent claude-hook: $out"
+    case "$out" in
+      present) say "✓ SessionStart hook already in ~/.claude/settings.json" ;;
+      added*)
+        say "✓ SessionStart hook added to ~/.claude/settings.json"
+        [ "$out" = added ] || say "  backup: ${out#added }"
+        ;;
+    esac
+    return 0
+  fi
+  HA_HOOK=failed
+  reason="$(printf '%s\n' "$out" | sed -n 's/^herdr-agent: //p' | head -1)"
+  [ -n "$reason" ] || reason="$(printf '%s\n' "$out" | grep -v '^$' | tail -1)"
+  log_line "herdr-agent claude-hook failed: $out"
+  say "⚠ SessionStart hook not added; ${reason:-herdr-agent claude-hook failed}"
+  return 1
+}
+
+# ha_claude_accounts: tell herdr each running Claude's resume command, then ask the account question
+# when this run has a terminal (standard input and output, and not --dry-run, which never gets here), or print
+# the command to run once. Sets HA_ACCOUNTS: ok | stopped | failed. The question's own interrupt ends only the question
+ha_claude_accounts() {
+  HA_ACCOUNTS=ok
+  local prep n rc crc was unreadable=0 s=s have=have
+  if prep="$(ha_launcher_run "$HA_BIN" claude-prep 2> /dev/null)"; then
+    log_line "herdr-agent claude-prep: $prep"
+  fi
+  n="$(ha_accounts_count "$HA_BIN")"
+  crc=$?
+  [ "$crc" = 4 ] && unreadable=1
+  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  [ "$n" -gt 0 ] || [ "$unreadable" = 1 ] || return 0
+  if [ -t 0 ] && [ -t 1 ]; then
+    # an interrupt during the steps above stops here: the question's own interrupt is not the install's
+    if [ "$HA_INTERRUPTED" = 1 ]; then
+      say "⚠ interrupted; herdr-agent is installed, and the account question wasn't asked"
+      HA_ACCOUNTS=stopped
+      return 1
+    fi
+    was="$HA_INTERRUPTED"
+    say ""
+    ha_launcher_run "$HA_BIN" accounts
+    rc=$?
+    HA_INTERRUPTED="$was"
+    case "$rc" in
+      0) ;;
+      3) HA_ACCOUNTS=stopped; log_line "herdr-agent accounts stopped"; return 1 ;;
+      *) HA_ACCOUNTS=failed; log_line "herdr-agent accounts failed rc=$rc"; return 1 ;;
+    esac
+    return 0
+  fi
+  ha_accounts_notice "$n" "$unreadable"
+  return 0
+}
+
+# What a run with no terminal prints instead of asking, and a --dry-run prints after its plan
+ha_accounts_notice() {
+  local n="$1" unreadable="$2" s=s have=have
+  if [ "$unreadable" = 1 ]; then
+    say "⚠ couldn't read every herdr session; some running Claude"
+    say "  conversations may have no saved account."
+  else
+    [ "$n" = 1 ] && { s=; have=has; } || have=have
+    say "⚠ $n running Claude conversation$s $have no saved account."
+  fi
+  say "  Run once, in a terminal: herdr-agent accounts"
+}
+
+# After a --dry-run's plan: the same lines, when the plan found conversations to ask about or a session that didn't answer
+ha_dry_run_notice() {
+  [ "${HA_PLAN_N:-0}" -gt 0 ] || [ "${HA_PLAN_UNREADABLE:-0}" = 1 ] || return 0
+  ha_accounts_notice "${HA_PLAN_N:-0}" "${HA_PLAN_UNREADABLE:-0}"
+}
+
 # ha_same_launcher <a> <b>: byte-identical files, or links with the same target
 ha_same_launcher() {
   if [ -L "$1" ] || [ -L "$2" ]; then
@@ -749,6 +900,8 @@ print_plan() {
   else
     say "  sessions       unknown (session list failed)"
   fi
+  # with no herdr to ask yet, the plan can't count the conversations
+  [ "$mode" = install ] && ha_plan_claude "${plan_bin:-none}"
   say "  log            $LOG"
 
   local shadow
@@ -779,6 +932,7 @@ print_plan_herdr_agent() {
   else
     ha_plan_install
     say "  herdr          not touched; no build, no session handed off"
+    ha_plan_claude
   fi
   say "  log            $LOG"
   if ! bin_dir_on_path; then
@@ -856,6 +1010,7 @@ main_herdr_agent() {
   print_plan_herdr_agent "$plan_mode"
 
   if [ "$mode" = dry-run ]; then
+    ha_dry_run_notice
     say ""
     say "dry run — nothing built, nothing written, no session touched."
     exit 0
@@ -877,9 +1032,19 @@ main_herdr_agent() {
   # an interrupt before the restart-entry step skips it; one during the step lets it finish
   trap ha_record_interrupt INT TERM
   ha_cmux_restart || status=3
+  [ "$HA_INTERRUPTED" = 1 ] || ha_claude_hook || status=3
   trap ha_interrupted_installed INT TERM
   if [ "$HA_INTERRUPTED" = 1 ]; then
     say "⚠ interrupted; herdr-agent is installed and its restart-entry step finished"
+    say "finish       herdr-agent accounts"
+    finish 3
+  fi
+  # the question: Ctrl-C ends only the question, so what was answered stays saved
+  trap ha_record_interrupt INT TERM
+  ha_claude_accounts || status=3
+  trap ha_interrupted_done INT TERM
+  if [ "$HA_INTERRUPTED" = 1 ]; then
+    ha_finish_row
     finish 3
   fi
 
@@ -925,6 +1090,10 @@ ha_finish_row() {
     nojq) say "finish       brew install jq, then herdr-agent cmux-restart" ;;
     failed) say "finish       herdr-agent cmux-restart" ;;
   esac
+  [ "${HA_HOOK:-ok}" = failed ] && say "finish       herdr-agent claude-hook"
+  case "${HA_ACCOUNTS:-ok}" in
+    stopped | failed) say "finish       herdr-agent accounts" ;;
+  esac
 }
 
 main() {
@@ -967,6 +1136,7 @@ main() {
   print_plan "$plan_mode"
 
   if [ "$mode" = dry-run ]; then
+    ha_dry_run_notice
     say ""
     say "dry run — nothing built, nothing written, no session touched."
     exit 0
@@ -1013,6 +1183,7 @@ main() {
   local ha_status=0
   HA_RESULT=""
   HA_CMUX=ok
+  HA_HERDR="$TARGET"
   if [ "$mode" = install ]; then
     trap ha_record_interrupt INT TERM
     swap_in_herdr_agent ⚠ || ha_status=3
@@ -1025,12 +1196,18 @@ main() {
       installed | kept-old | same)
         if [ "$HA_INTERRUPTED" = 1 ]; then
           say "⚠ interrupted; herdr-agent is installed, cmux restart entries not checked"
+          HA_ACCOUNTS=stopped
           ha_status=3
         else
           ha_cmux_restart || ha_status=3
+          [ "$HA_INTERRUPTED" = 1 ] || ha_claude_hook || ha_status=3
           if [ "$HA_INTERRUPTED" = 1 ]; then
             say "⚠ interrupted; herdr-agent is installed and its restart-entry step finished"
+            HA_ACCOUNTS=stopped
             ha_status=3
+          else
+            # before any handoff: a handoff closes every attached window, and the question must finish while this one shows it
+            ha_claude_accounts || ha_status=3
           fi
         fi
         ;;

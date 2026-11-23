@@ -1,10 +1,11 @@
 #!/bin/bash
-# Account-preserving herdr-agent recovery, through real launcher entry points.
+# Account-preserving herdr-agent restart, through real launcher entry points: the records the SessionStart
+# hook writes, the `resume` verb herdr types into a restored pane, and the tab restore that only reattaches.
 # All Herdr/agent processes are stand-ins in an isolated HOME and sized PTY.
 # Python's standard-library pty driver supplies the terminal, not a test framework.
 # Usage: RBF_TEST_ROOT=<scratch> bash rbf/scripts/herdr-agent-restore.test.sh <case>
 # Cases: profile-pair reattach unset-explicit legacy-invalid unavailable-override
-#        parallel-atomic write-failure compatibility privacy continuity live-auth-status
+#        parallel-atomic write-failure compatibility privacy unreadable profile-save-fails live-auth-status typed-late
 set -Eeuo pipefail
 CASE=${1:-profile-pair}
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -30,6 +31,7 @@ STATE=$BASE/state
 DB=$BASE/db.json
 ID_A=11111111-1111-4111-8111-111111111111
 ID_B=22222222-2222-4222-8222-222222222222
+ID_C=33333333-3333-4333-8333-333333333333
 SURFACE_A=AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA
 SURFACE_B=BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB
 SURFACE=$SURFACE_A
@@ -40,6 +42,8 @@ SOURCE=${HERDR_AGENT_UNDER_TEST:-$REPO/rbf/src/herdr-agent/bin/herdr-agent}
 /bin/cp "$SOURCE" "$APP/bin/herdr-agent"
 chmod 755 "$APP/bin/herdr-agent"
 for agent in claude codex pi agy; do ln -s ../../../bin/herdr-agent "$APP/share/herdr-agent/bin/$agent"; done
+/bin/cp "$(dirname "$SOURCE")/../share/herdr-agent/hook-session" "$APP/share/herdr-agent/hook-session"
+chmod 755 "$APP/share/herdr-agent/hook-session"
 JQ=$(command -v jq)
 PYTHON=$(command -v python3)
 ln -s "$JQ" "$BASE/bin/jq"
@@ -121,7 +125,13 @@ case "$1 ${2:-}" in
     fi
     jq '{result:{panes:.panes}}' <<< "$snapshot"
     ;;
-  'agent list') jq '{result:{agents:[.panes[] | select(.agent_session.value != "")]}}' "$FAKE_DB" ;;
+  'agent list')
+    # .late_until: a server that answers before it lists the conversations it restored, until that time
+    if jq -e --argjson now "$(date +%s)" '(.late_until // 0) > $now' "$FAKE_DB" >/dev/null; then
+      printf '{"result":{"agents":[]}}\n'
+    else
+      jq '{result:{agents:[.panes[] | select(.agent_session.value != "")]}}' "$FAKE_DB"
+    fi ;;
   'tab create'|'workspace create')
     launch=
     while (($#)); do
@@ -162,6 +172,16 @@ if [[ -n $id && -n ${HERDR_PANE_ID:-} ]]; then
   /bin/mv -f "$FAKE_DB.tmp" "$FAKE_DB"
   rmdir "$FAKE_DB.lock"
 fi
+# Claude reports its conversation through its SessionStart hook; herdr-agent's hook is the one under test
+sid=$id; src=resume
+if [[ -z $sid ]]; then
+  for ((i=0;i<${#args[@]};i++)); do [[ ${args[i]} == --session-id ]] && sid=${args[i+1]:-}; done
+  src=startup
+fi
+if [[ -n $sid && -z ${FAKE_NO_HOOK:-} && ${FAKE_AGENT_KIND:-claude} == claude ]]; then
+  jq -cn --arg id "$sid" --arg s "$src" '{hook_event_name:"SessionStart",session_id:$id,source:$s}' |
+    /bin/zsh -f "$FAKE_APP/share/herdr-agent/hook-session" > /dev/null 2>> "$FAKE_BASE/hook.err" || true
+fi
 if [[ ${HERDR_TEST_NATIVE_OBSERVER:-} == 1 ]]; then
   [[ ${args[0]:-} == --resume && -n ${args[1]:-} && ${#args[@]} == 2 ]] || exit 74
   "$REAL_CLAUDE_BIN" auth status --json > "$FAKE_BASE/native-observed.json"
@@ -194,7 +214,10 @@ ENV_BASE=("HOME=$BASE/home" "PATH=$BASE/bin:/usr/bin:/bin:/usr/sbin:/sbin" "TMPD
   "HERDR_AGENT=on" "HERDR_AGENT_SESSION=fixture" "HERDR_AGENT_STATE_DIR=$STATE"
   "HERDR_AGENT_CHECK_AGENT=$BASE/real-agent" "HERDR_AGENT_ATTACH=$BASE/attach-observer"
   "CMUX_WORKSPACE_ID=CCCCCCCC-CCCC-4CCC-8CCC-CCCCCCCCCCCC"
-  "FAKE_BASE=$BASE" "FAKE_DB=$DB" "FAKE_APP=$APP" "FAKE_AGENT_KIND=claude")
+  "HERDR_AGENT_CMUX_FALLBACK=$BASE/no-cmux"
+  "FAKE_BASE=$BASE" "FAKE_DB=$DB" "FAKE_APP=$APP" "FAKE_AGENT_KIND=claude"
+  # a tab waits this long for herdr to bring a conversation back; typed-late sets its own
+  "HERDR_AGENT_REPLAY_WAIT=3")
 EXTRA=()
 run() {
   local config=$1; shift
@@ -205,6 +228,23 @@ run() {
 }
 launch() { run "$1" "$APP/share/herdr-agent/bin/claude" --session-id "${2:-$ID_A}"; }
 restore() { run "$1" "$APP/bin/herdr-agent" attach --restore; }
+# what herdr types into a restored pane: no cmux tab, the pane's own variables
+pane_resume() {
+  local config=$1; shift
+  local envs=("${ENV_BASE[@]}" "HERDR_ENV=1" "HERDR_PANE_ID=w1:p1" "HERDR_SESSION=fixture" "HERDR_SOCKET_PATH=$BASE/socket")
+  [[ ! ${EXTRA[*]-} ]] || envs+=("${EXTRA[@]}")
+  [[ $config == unset ]] || envs+=("CLAUDE_CONFIG_DIR=$config")
+  (trap - ERR; cd "$BASE/project" && /usr/bin/env -i "${envs[@]}" "$PYTHON" "$BASE/tty-driver.py" "$APP/bin/herdr-agent" resume claude "$@") > "$BASE/last.out" 2>&1
+}
+record() { echo "$STATE/claude-accounts/$1.json"; }
+# the pane resume refused: it started nothing, exited 0, and printed the phrase
+declined() {
+  local config=$1 phrase=$2 id=$3 before; before=$(calls)
+  local rc=0; pane_resume "$config" "$id" || rc=$?
+  [[ $rc == 0 ]] || fail "a refusal exits 0 (the pane stays a usable shell), got $rc"
+  [[ $(calls) == "$before" ]] || fail 'refusal started an agent'
+  grep -Fq "$phrase" "$BASE/last.out" || fail "missing diagnostic: $phrase"
+}
 clear_panes() { jq '.panes=[]' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"; }
 calls() { wc -l < "$BASE/calls.jsonl" | tr -d ' '; }
 attaches() { wc -l < "$BASE/attaches.jsonl" | tr -d ' '; }
@@ -230,67 +270,80 @@ case "$CASE" in
     launch "$PROFILE_A" "$ID_A"
     SURFACE=$SURFACE_B; launch "$PROFILE_B" "$ID_B"
     clear_panes
-    SURFACE=$SURFACE_A; restore "$PROFILE_B"; last_profile "$PROFILE_A"
+    # each conversation comes back on the account its own start recorded, whatever the resuming shell has
+    pane_resume "$PROFILE_B" "$ID_A"; last_profile "$PROFILE_A"
     jq -se --arg id "$ID_A" '.[-1].argv==["--resume",$id]' "$BASE/calls.jsonl" >/dev/null || fail 'resume ID/argv changed'
-    SURFACE=$SURFACE_B; restore "$PROFILE_A"; last_profile "$PROFILE_B"
+    pane_resume "$PROFILE_A" "$ID_B"; last_profile "$PROFILE_B"
     ;;
   reattach)
     launch "$PROFILE_A"
-    if [[ -d $STATE/claude-launch ]]; then
-      /bin/cp "$STATE/claude-launch/"*.json "$BASE/original-binding"
-    fi
     before=$(calls)
     SURFACE=$SURFACE_B
     run "$PROFILE_B" "$APP/bin/herdr-agent" attach fixture w1:p1
     [[ $(calls) == "$before" ]] || fail 'reattach restarted agent'
     run "$PROFILE_B" "$APP/share/herdr-agent/bin/claude" --resume "$ID_A"
     [[ $(calls) == "$before" ]] || fail 'takeover restarted agent'
-    if [[ -f $BASE/original-binding ]]; then
-      cmp -s "$STATE/claude-launch/"*.json "$BASE/original-binding" || fail 'reattach changed original binding'
-    fi
-    clear_panes; restore "$PROFILE_B"; last_profile "$PROFILE_A"
+    cp "$(record "$ID_A")" "$BASE/original-record"
+    # a restore never starts Claude: with the pane gone it only says so
+    clear_panes
+    SURFACE=$SURFACE_A; refused "$PROFILE_B" "isn't running in herdr"
+    cmp -s "$(record "$ID_A")" "$BASE/original-record" || fail 'restore changed the record'
+    # a pane herdr lists with no agent (a refused shell): attaching it keeps the tab's Claude note, id included
+    launch "$PROFILE_A" "$ID_B"
+    jq --arg id "$ID_B" '.id=$id' "$STATE/tabs/$SURFACE" > "$STATE/tabs/.edit"; /bin/mv -f "$STATE/tabs/.edit" "$STATE/tabs/$SURFACE"
+    jq '.panes |= map(.agent=null | .agent_session=null)' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
+    pane=$(jq -r '.panes[0].pane_id' "$DB")
+    run "$PROFILE_B" "$APP/bin/herdr-agent" attach fixture "$pane"
+    jq -e --arg id "$ID_B" '.agent=="claude" and .id==$id' "$STATE/tabs/$SURFACE" >/dev/null || fail 'attaching an agentless pane turned the Claude note generic'
     ;;
   unset-explicit)
-    launch unset; clear_panes; restore "$PROFILE_B"
+    launch unset; clear_panes; pane_resume "$PROFILE_B" "$ID_A"
     jq -se '.[-1].config_set==false' "$BASE/calls.jsonl" >/dev/null || fail 'unset launch acquired a profile'
     clear_panes
     SURFACE=$SURFACE_B; launch "$BASE/home/.claude" "$ID_B"
-    clear_panes; restore unset; last_profile "$BASE/home/.claude"
+    clear_panes; pane_resume unset "$ID_B"; last_profile "$BASE/home/.claude"
     odd="$BASE/profile space"$'\t'"quote'\"\$(oops)"$'\n'
-    mkdir -p "$odd"; clear_panes; launch "$odd"; clear_panes; restore "$PROFILE_B"; last_profile "$odd"
+    mkdir -p "$odd"; clear_panes; launch "$odd" "$ID_C"; clear_panes; pane_resume "$PROFILE_B" "$ID_C"; last_profile "$odd"
     ;;
   legacy-invalid)
     launch "$PROFILE_A"; legacy_note
     before=$(calls); restore "$PROFILE_B"; [[ $(calls) == "$before" ]] || fail 'living legacy pane restarted'
-    legacy_note; clear_panes; refused "$PROFILE_B" 'original account profile is unknown'
+    # a tab-separated note with no conversation id is never repaired by its saved pane id, even with that pane alive
+    printf 'fixture\tw1:p1\tclaude\t\n' > "$STATE/tabs/$SURFACE"
+    before_attaches=$(attaches); refused "$PROFILE_B" "this tab's note names no Claude conversation"
+    # its pane gone, the note is a refusal, never a start
+    legacy_note; clear_panes; refused "$PROFILE_B" "isn't running in herdr"
     for data in '{' '{"version":999}' '[]' '{"version":1,"agent":"claude"}'; do
       printf '%s\n' "$data" > "$STATE/tabs/$SURFACE"
-      refused "$PROFILE_B" 'saved record is invalid or unsupported'
+      refused "$PROFILE_B" "this tab's note can't be read."
     done
     jq -cn '{version:1,session:"fixture",pane:"w1:p1",terminal_id:"term_fixture1",agent:"claude",id:"",claude_config:{kind:"unknown",reason:"unrecorded"}}' > "$STATE/tabs/$SURFACE"
-    refused "$PROFILE_B" "can't restore this tab: original account profile is unknown"
+    refused "$PROFILE_B" "this tab's note names no Claude conversation"
     ;;
   unavailable-override)
     launch "$PROFILE_A"; clear_panes; rmdir "$PROFILE_A"
-    refused "$PROFILE_B" 'saved account profile is unavailable'
+    declined "$PROFILE_B" 'saved account profile is unavailable' "$ID_A"
+    grep -Fq "Profile: \"$PROFILE_A\"" "$BASE/last.out" || fail 'unavailable profile path not shown'
     mkdir -p "$PROFILE_A"
     for key in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
       EXTRA=("$key=credential-sentinel-never-store")
-      refused "$PROFILE_B" 'an authentication override is set'
+      declined "$PROFILE_B" 'an authentication override is set' "$ID_A"
     done
     EXTRA=(); clear_panes
-    launch relative-profile; clear_panes; refused "$PROFILE_B" 'original account profile is unknown'
-    clear_panes; launch ''; clear_panes; refused "$PROFILE_B" 'original account profile is unknown'
+    # an unsupported or empty profile was never an account: no record, so the pane says so
+    launch relative-profile "$ID_B"; clear_panes; declined "$PROFILE_B" "didn't restart: no saved account" "$ID_B"
+    clear_panes; launch '' "$ID_C"; clear_panes; declined "$PROFILE_B" "didn't restart: no saved account" "$ID_C"
+    declined "$PROFILE_B" 'not a Claude conversation id; nothing changed' '../x'
+    [[ ! -e "$STATE/claude-accounts/..x.json" && $(ls "$STATE/claude-accounts" | wc -l | tr -d ' ') == 3 ]] || fail 'a bad id wrote a record'
     ;;
   parallel-atomic)
     (SURFACE=$SURFACE_A; launch "$PROFILE_A" "$ID_A") & a=$!
     (SURFACE=$SURFACE_B; launch "$PROFILE_B" "$ID_B") & b=$!
     wait "$a"; wait "$b"
     clear_panes
-    SURFACE=$SURFACE_A; restore "$PROFILE_B"; last_profile "$PROFILE_A"
-    SURFACE=$SURFACE_B; restore "$PROFILE_A"; last_profile "$PROFILE_B"
-    # Fail after creating a private temporary file, before publishing a new note.
-    /bin/cp "$STATE/tabs/$SURFACE" "$BASE/prior-note"
+    pane_resume "$PROFILE_B" "$ID_A"; last_profile "$PROFILE_A"
+    pane_resume "$PROFILE_A" "$ID_B"; last_profile "$PROFILE_B"
+    # a failure after the private temporary file exists, before publication: no torn record
     cat > "$BASE/bin/mktemp" <<'SH'
 #!/bin/bash
 file=$(/usr/bin/mktemp "$@") || exit
@@ -298,23 +351,38 @@ printf '{"version":' > "$file"
 exit 1
 SH
     chmod 755 "$BASE/bin/mktemp"
-    saved_pane=$(jq -r .pane "$BASE/prior-note")
-    run "$PROFILE_A" "$APP/bin/herdr-agent" attach fixture "$saved_pane"
-    [[ ! -e "$STATE/tabs/$SURFACE" ]] || fail 'failed publication left a stale recovery note'
-    refused "$PROFILE_A" 'this tab has no saved herdr pane' 
+    SURFACE=$SURFACE_A; launch "$PROFILE_A" "$ID_C"
     /bin/rm "$BASE/bin/mktemp"
-    # A torn/partial external note must never become a profile selection.
-    printf '{"version":1,"session":"fixture",' > "$STATE/tabs/$SURFACE"
-    refused "$PROFILE_A" 'saved record is invalid or unsupported'
+    [[ ! -e "$(record "$ID_C")" ]] || fail 'failed publication left a record'
+    clear_panes; declined "$PROFILE_B" "didn't restart: no saved account" "$ID_C"
+    # a torn external record never becomes an account
+    printf '{"version":1,"conversation_id":"%s",' "$ID_C" > "$(record "$ID_C")"
+    declined "$PROFILE_B" 'its saved record is invalid' "$ID_C"
+    # an unparseable record that sorts first costs only itself: every account is still named
+    printf '{"version":1,' > "$STATE/claude-accounts/00000000-0000-4000-8000-000000000000.json"
+    declined "$PROFILE_B" 'its saved record is invalid' "$ID_C"
+    grep -Fq 'profile-a | profile-b' "$BASE/last.out" || fail 'an unparseable record hid accounts from the hint'
+    # a hint too long for one line: --profile ends its line, the list follows, and no line passes 58 columns
+    launch "$BASE/9-averyverylongaccountnamehere_example.com" 44444444-4444-4444-8444-444444444444
+    launch "$BASE/8-anotherverylongnameaccount_example.org" 55555555-5555-4555-8555-555555555555
+    declined "$PROFILE_B" 'its saved record is invalid' "$ID_C"
+    grep -Fqx '      --profile \' <(tr -d '\r' < "$BASE/last.out") || fail 'a long hint did not break after --profile'
+    [[ $(python3 -c 'import sys; print(sum(1 for l in sys.stdin.read().split("\n") if len(l.rstrip("\r")) > 58))' < "$BASE/last.out" ) == 0 ]] || fail 'a hint line passes 58 columns'
     ;;
   write-failure)
     : > "$STATE/claude-launch"
     launch "$PROFILE_A"
-    grep -Fq "couldn't save Claude account context" "$BASE/last.out" || fail 'save failure was hidden'
+    grep -Fq "couldn't save this tab's account." "$BASE/last.out" || fail 'save failure was hidden'
     [[ $(attaches) == 1 && $(calls) == 1 ]] || fail 'save failure lost created agent/attach'
-    clear_panes; refused "$PROFILE_B" 'original account profile is unknown'
     /bin/rm "$STATE/claude-launch"
-    launch "$PROFILE_A"
+    # an unwritable record folder: Claude still starts, and the pane after a restart is a shell with a line
+    /bin/rm -rf "$STATE/claude-accounts"; : > "$STATE/claude-accounts"
+    launch "$PROFILE_A" "$ID_B"
+    [[ $(calls) == 2 ]] || fail 'a record write failure stopped Claude'
+    grep -Fq "couldn't save its account" "$BASE/hook.err" || fail 'the record write failure was hidden'
+    /bin/rm "$STATE/claude-accounts"; clear_panes
+    declined "$PROFILE_B" "didn't restart: no saved account" "$ID_B"
+    launch "$PROFILE_A" "$ID_C"
     clear_panes
     cat > "$BASE/bin/mktemp" <<'SH'
 #!/bin/bash
@@ -322,8 +390,8 @@ case "$1" in */tabs/.claude*) exit 1 ;; esac
 exec /usr/bin/mktemp "$@"
 SH
     chmod 755 "$BASE/bin/mktemp"
-    launch "$PROFILE_B" "$ID_B"
-    grep -Fq "couldn't save Claude account context" "$BASE/last.out" || fail 'tab-note failure was hidden'
+    launch "$PROFILE_B" "$ID_A"
+    grep -Fq "couldn't save this tab's account." "$BASE/last.out" || fail 'tab-note failure was hidden'
     /bin/rm "$BASE/bin/mktemp"
     clear_panes; refused "$PROFILE_B" 'this tab has no saved herdr pane'
     ;;
@@ -337,7 +405,7 @@ SH
     run "$PROFILE_A" "$APP/bin/herdr-agent" attach --remote 'example.invalid' --session 'remote-fixture'
     restore "$PROFILE_B"
     jq -se 'length==2 and .[0]==.[1] and .[0]==["--remote","example.invalid","--session","remote-fixture"]' "$BASE/remotes.jsonl" >/dev/null || fail 'remote restore changed arguments'
-    # The original parser must not interpret a compact JSON note as a Claude TSV command.
+    # an older parser must not read a compact JSON note as a Claude TSV command
     clear_panes; launch "$PROFILE_A"; clear_panes
     if [[ -n ${HERDR_TEST_OLD_LAUNCHER:-} ]]; then
       /bin/cp "$APP/bin/herdr-agent" "$BASE/new-launcher"
@@ -350,44 +418,39 @@ SH
   privacy)
     EXTRA=('ANTHROPIC_API_KEY=credential-sentinel-never-store')
     launch "$PROFILE_A"; clear_panes; EXTRA=()
-    refused "$PROFILE_B" 'original account profile is unknown'
+    declined "$PROFILE_B" "didn't restart: no saved account" "$ID_A"
     if grep -R -Fq credential-sentinel-never-store "$STATE"; then fail 'credential leaked into persisted state'; fi
     if grep -Fq credential-sentinel-never-store "$BASE/last.out"; then fail 'credential leaked into diagnostic'; fi
-    [[ $(/usr/bin/stat -f %Lp "$STATE/claude-launch") == 700 ]] || fail 'binding directory is not private'
-    for file in "$STATE/claude-launch/"*.json "$STATE/tabs/$SURFACE"; do
+    launch "$PROFILE_B" "$ID_B"
+    for dir in "$STATE/claude-launch" "$STATE/claude-accounts"; do
+      [[ $(/usr/bin/stat -f %Lp "$dir") == 700 ]] || fail "$dir is not private"
+    done
+    for file in "$STATE/claude-launch/"*.json "$STATE/claude-accounts/"*.json "$STATE/tabs/$SURFACE"; do
       [[ $(/usr/bin/stat -f %Lp "$file") == 600 ]] || fail 'new record is not private'
     done
     ;;
-  continuity)
-    launch "$PROFILE_A"; before=$(calls)
+  unreadable)
+    # herdr that can't say what runs is uncertainty: the restore attaches nothing and starts nothing
+    launch "$PROFILE_A"; before=$(calls); before_attaches=$(attaches)
+    # the pane holds the conversation and the tab's note names it
+    jq --arg id "$ID_A" '.panes[0].agent_session.value=$id' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
+    jq --arg id "$ID_A" '.id=$id' "$STATE/tabs/$SURFACE" > "$STATE/tabs/.edit"; /bin/mv -f "$STATE/tabs/.edit" "$STATE/tabs/$SURFACE"
     for key in FAKE_SESSION_FAILURE FAKE_PANE_FAILURE; do
       for failure in exit malformed empty multiple; do
         EXTRA=("$key=$failure")
-        refused "$PROFILE_B" 'its terminal identity changed'
+        refused "$PROFILE_B" "couldn't read herdr's"
       done
     done
     EXTRA=()
+    # a pane that moved is still found by its conversation id
     jq '.panes[0].pane_id="w2:p1"' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
+    jq --arg id "$ID_A" '.panes[0].agent_session.value=$id' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
     restore "$PROFILE_B"
-    jq -se '.[-1][2]=="w2:p1"' "$BASE/attaches.jsonl" >/dev/null || fail 'did not follow terminal across layout move'
-    [[ $(calls) == "$before" ]] || fail 'move restarted agent'
-    jq '.panes[0].agent=null | .panes[0].agent_session.agent="claude"' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
-    restore "$PROFILE_B"
-    jq -e --arg p "$PROFILE_A" '.agent=="claude" and .claude_config.value==$p' "$STATE/tabs/$SURFACE" >/dev/null || fail 'undetected live attach lost Claude profile'
-    jq '.panes[0].terminal_id="term_handoff"' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
-    refused "$PROFILE_B" 'its terminal identity changed'
-    # Reuse the saved location with a different terminal and conversation.
-    jq --arg id "$ID_B" '.panes[0].agent_session.value=$id' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
-    refused "$PROFILE_B" 'its terminal identity changed'
-    jq '.panes[0].terminal_id="term_fixture1" | .race=true' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
-    refused "$PROFILE_B" 'its terminal identity changed'
-    clear_panes; launch "$PROFILE_A"
-    jq --arg id "$ID_A" '.panes=[{pane_id:"w9:p9",terminal_id:"term_undetected",agent:null,agent_session:{agent:"claude",value:$id}}]' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
-    refused "$PROFILE_B" 'its terminal identity changed'
-    jq '.panes=[42]' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
-    refused "$PROFILE_B" 'its terminal identity changed'
-    clear_panes; touch "$BASE/late-handoff"
-    refused "$PROFILE_B" 'its terminal identity changed'
+    jq -se '.[-1][2]=="w2:p1"' "$BASE/attaches.jsonl" >/dev/null || fail 'did not follow the conversation across a layout move'
+    [[ $(calls) == "$before" ]] || fail 'a move restarted the agent'
+    # two panes with the conversation: a refusal, nothing attached
+    jq --arg id "$ID_A" '.panes += [{pane_id:"w3:p1",terminal_id:"term_other",agent:"claude",agent_session:{agent:"claude",value:$id}}]' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
+    before_attaches=$(attaches); refused "$PROFILE_B" 'runs in 2 herdr panes'
     ;;
   live-auth-status)
     # Authentication must see the real home; only Herdr/XDG state stays isolated.
@@ -413,11 +476,76 @@ SH
           "CMUX_CUSTOM_CLAUDE_PATH=$APP/share/herdr-agent/bin/claude" 'CMUX_CLAUDE_HOOKS_DISABLED=1')
       fi
       caller=$HERDR_TEST_PROFILE_B; [[ $slot != B ]] || caller=$HERDR_TEST_PROFILE_A
-      restore "$caller"
+      pane_resume "$caller" "$ID_A"
       jq -se '.[0].loggedIn==true and .[1].loggedIn==true and .[0].email==.[1].email and .[0].authMethod==.[1].authMethod' \
         "$BASE/native-baseline.json" "$BASE/native-observed.json" >/dev/null || fail 'native restored identity mismatch'
       EXTRA=()
     done
+    ;;
+  profile-save-fails)
+    launch "$PROFILE_A"; clear_panes
+    cp "$(record "$ID_A")" "$BASE/original-record"
+    cat > "$BASE/bin/mktemp" <<'SH'
+#!/bin/bash
+case "$1" in */claude-accounts/*) exit 1 ;; esac
+exec /usr/bin/mktemp "$@"
+SH
+    chmod 755 "$BASE/bin/mktemp"
+    # your answer is the account even when it can't be saved: Claude starts on it, and says so
+    pane_resume "$PROFILE_A" "$ID_A" --profile "$PROFILE_B"
+    last_profile "$PROFILE_B"
+    grep -Fq "couldn't save the account; starting anyway" "$BASE/last.out" || fail 'the failed save was not reported'
+    cmp -s "$(record "$ID_A")" "$BASE/original-record" || fail 'a failed save changed the old record'
+    # no old record at all: the same
+    pane_resume unset "$ID_C" --profile "$PROFILE_B"
+    last_profile "$PROFILE_B"
+    /bin/rm "$BASE/bin/mktemp"
+    ;;
+  typed-late)
+    # herdr's server answers before it lists the conversation its own resume brings back (the reboot of
+    # 2026-11-25): a resume typed then waits for that pane, and never opens a second copy
+    sdir=$BASE/config/herdr/sessions/fixture
+    mkdir -p "$sdir"
+    jq -n --arg id "$ID_A" '{workspaces:[{panes:[{agent_session:{agent:"claude",value:$id},agent_resume:{argv:["herdr-agent","resume","claude",$id]}}]}]}' > "$sdir/session.json"
+    : > "$sdir/herdr.sock"   # the server's API socket, made as it started: just now
+    jq --arg id "$ID_A" --argjson until $(( $(date +%s) + 4 )) '.late_until=$until | .panes=[{pane_id:"w1:p1",terminal_id:"term_fixture1",agent:"claude",agent_session:{agent:"claude",value:$id}}]' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
+    touch "$BASE/attaches.jsonl"
+    before=$(calls); a0=$(attaches)
+    EXTRA=("HERDR_AGENT_REPLAY_WAIT=20")
+    ( run unset "$APP/share/herdr-agent/bin/claude" --resume "$ID_A"; echo $? > "$BASE/typed.rc" ) &
+    sleep 2
+    /bin/zsh -fc 'zmodload zsh/system; zsystem flock -t 0 -f fd "$1"' _ "$STATE/locks/fixture.lock" ||
+      fail 'the session lock was held while the typed resume waited'
+    wait
+    [[ $(cat "$BASE/typed.rc") == 0 ]] || fail "the typed resume exited $(cat "$BASE/typed.rc")"
+    [[ $(calls) == "$before" ]] || fail 'a typed resume opened a second copy while herdr was bringing it back'
+    [[ $(attaches) == $((a0 + 1)) ]] || fail 'the typed resume attached nothing'
+    jq -e '.[2] == "w1:p1"' <<< "$(tail -1 "$BASE/attaches.jsonl")" >/dev/null || fail 'it attached to a pane other than herdr'"'"'s'
+    grep -Fq 'waiting for herdr to bring it back' "$BASE/last.out" || fail 'no waiting line'
+    # herdr never lists it: at the deadline the typed resume opens its pane, as it would have at once
+    jq --argjson until $(( $(date +%s) + 60 )) '.late_until=$until' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
+    : > "$sdir/herdr.sock"
+    before=$(calls); EXTRA=("HERDR_AGENT_REPLAY_WAIT=2")
+    run unset "$APP/share/herdr-agent/bin/claude" --resume "$ID_A"
+    [[ $(calls) == $((before + 1)) ]] || fail 'at the deadline the typed resume opened nothing'
+    grep -Fq 'waiting for herdr to bring it back' "$BASE/last.out" || fail 'no waiting line before the deadline'
+    clear_panes
+    jq 'del(.late_until)' "$DB" > "$DB.edit"; /bin/mv -f "$DB.edit" "$DB"
+    EXTRA=("HERDR_AGENT_REPLAY_WAIT=20")
+    # no wait when herdr won't resume it: a server up for minutes, or resume turned off, or a conversation it doesn't hold
+    touch -t "$(date -v-5M +%Y%m%d%H%M.%S)" "$sdir/herdr.sock"
+    before=$(calls); run unset "$APP/share/herdr-agent/bin/claude" --resume "$ID_A"
+    [[ $(calls) == $((before + 1)) ]] && ! grep -Fq 'waiting for herdr' "$BASE/last.out" || fail 'it waited on a server up for minutes'
+    clear_panes
+    : > "$sdir/herdr.sock"
+    printf '[session]\nresume_agents_on_restore = false\n' > "$BASE/config/herdr/config.toml"
+    before=$(calls); run unset "$APP/share/herdr-agent/bin/claude" --resume "$ID_A"
+    [[ $(calls) == $((before + 1)) ]] && ! grep -Fq 'waiting for herdr' "$BASE/last.out" || fail 'it waited though herdr resumes nothing'
+    /bin/mv -f "$BASE/config/herdr/config.toml" "$BASE/config/herdr/config.toml.off"
+    clear_panes
+    before=$(calls); run unset "$APP/share/herdr-agent/bin/claude" --resume "$ID_B"
+    [[ $(calls) == $((before + 1)) ]] && ! grep -Fq 'waiting for herdr' "$BASE/last.out" || fail 'it waited for a conversation herdr doesn'"'"'t hold'
+    EXTRA=()
     ;;
   *) echo "unknown case: $CASE" >&2; exit 64 ;;
 esac

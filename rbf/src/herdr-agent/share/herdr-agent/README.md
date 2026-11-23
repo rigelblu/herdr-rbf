@@ -154,7 +154,8 @@ launch also records its original profile, before the first attach.
 | --- | --- | --- |
 | tab → pane | `$state_dir/tabs/<surface>` | which pane to show when cmux restarts this tab |
 | pane → tab | `$state_dir/panes/<session>.<pane>` | which tab an agent's hooks should reach now |
-| Claude launch | `$state_dir/claude-launch/<encoded session and terminal>.json` | which profile started this terminal |
+| Claude launch | `$state_dir/claude-launch/<encoded session and terminal>.json` | which profile started this terminal (kept, no longer read for a restart) |
+| Claude account | `$state_dir/claude-accounts/<conversation id>.json` | which account a restart resumes this conversation on |
 
 `$state_dir` is `$HERDR_AGENT_STATE_DIR`, else `$XDG_STATE_HOME/herdr-agent`, else
 `~/.local/state/herdr-agent`. The pane note remains three tab-separated fields:
@@ -181,32 +182,59 @@ manage authentication within that profile. Attaching from a different account's 
 not change the saved profile. The selector identifies a directory, not an immutable email:
 replacing credentials inside that profile changes the account Claude will use.
 
-For a running pane, restore follows its opaque terminal ID even if its public pane ID moved.
-A reused pane ID or an unverified identity after a native handoff refuses automatic recovery.
-For a gone pane, restore runs the usual `claude --resume <id>` wrapper with the saved selector.
-It does not replay the original flags, alter account credentials, or move history or memory.
+### After a restart
 
-Automatic recovery stops with advice when the record is invalid, the saved profile directory
-is inaccessible, or the profile was never recorded. An explicitly empty or relative directory,
-or an original launch using `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or
-`CLAUDE_CODE_OAUTH_TOKEN`, records an unknown profile. Those authentication overrides in the
-restoring shell also stop a dead-pane recovery: retry from a shell without them, or resume
-manually with the intended account.
+herdr's own resume is the only thing that starts a Claude conversation: each Claude pane carries
+the saved command `herdr-agent resume claude <id>` (see `agent_resume` in herdr's `session.json`),
+and herdr types it into the restored pane. The verb reads `claude-accounts/<id>.json` and starts
+Claude on exactly that profile (`CLAUDE_CONFIG_DIR` set to the saved folder, or removed for an
+unset one), with cmux's hook settings. In a pane it also claims the start for this launcher's `claude`
+link, in the `CMUX_AGENT_LAUNCH_*` variables cmux's own wrapper sets. cmux saves the claimed program
+and replays it after its next restart; with no claim it saves Claude's own, and its replay starts a
+second copy in the tab.
+
+A tab only reattaches: `herdr-agent attach --restore`, and cmux's replay of `claude --resume <id>`,
+find the conversation by its id (or, for a shell the verb left behind, by the record's last pane, on an
+exact session, pane and terminal id) and never start Claude. A herdr server can answer before it has put its
+panes back, so both keep looking for up to 30 s (`HERDR_AGENT_REPLAY_WAIT`), and say they're waiting,
+before they refuse. A `claude --resume <id>` you type waits the same way while herdr's own resume is due to bring
+the conversation back (its server started within the last minute and its saved session holds it),
+then shows it instead of starting a second copy. When several tab notes name one
+conversation, the tab that attached last wins.
+
+The record is written by the `SessionStart` hook (`hook-session`, run through the one guarded entry
+`install-rbf.sh` adds to `~/.claude/settings.json`), from the Claude process's own environment:
+a launch typed in a cmux tab replaces it, a conversation with no record gets one from its first
+start, and a restore, an attach, herdr's own resume or cmux's replay never write it. The same hook
+reports the resume command to herdr, and keeps the tab note's conversation id current, so a restart
+still finds a conversation after `/clear`. A `claude -p`, or a Claude started inside another one,
+changes nothing. Records hold profile folders, never tokens or keys.
+
+Automatic recovery stops, leaving a shell and one line, when there is no record, the record says the
+profile is unknown, the saved profile directory is inaccessible, or an authentication override is set.
+An explicitly empty or relative directory, or an original launch using `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`, records an unknown profile. The line carries the
+command that resumes it on the account you choose: `herdr-agent resume claude <id> --profile <default
+or label or folder>`, which also records your choice. `herdr-agent accounts` asks once for each running
+conversation that has no record.
 
 For example, if your shell already defines `claude1` and `claude2` for the two cswap
 profiles, resume deliberately from the project folder with `claude1 --resume <id>` or
-`claude2 --resume <id>`, choosing the intended account. The launcher does not add these aliases.
+`claude2 --resume <id>` in a cmux tab, choosing the intended account. The launcher does not add these aliases.
 
-Older tab notes still attach a living Claude pane. Once that pane is gone they refuse to
-guess its account. A live attach can save a known launch binding, when one exists. Rolling
-back to an older launcher preserves remote and other-agent notes; it cannot automatically
-resume new Claude JSON notes.
+Older tab notes still attach a living Claude pane. Rolling back to an older launcher preserves remote
+and other-agent notes and leaves the hook entry doing nothing; Claude panes that already carry
+`herdr-agent resume …` come back as shells until resumed by hand.
 
 Run the launcher regression fixtures without model requests:
 
 ```bash
 RBF_TEST_ROOT=<scratch> bash rbf/scripts/herdr-agent-restore.test.sh profile-pair
 ```
+
+`rbf/scripts/herdr-agent-restart.test.sh <case>` proves a restart against a real herdr server stopped
+and started in a throwaway home (`RBF_TEST_ROOT`, and `RBF_TEST_HERDR` set to a release build of herdr),
+with stand-ins for Claude and cmux.
 
 The existing `herdr-agent check` TSV assertion exercises Pi's tab note; that format
 remains unchanged. Claude JSON recovery is covered by the separate harness above.

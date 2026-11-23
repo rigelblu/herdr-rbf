@@ -35,6 +35,13 @@
 #                                   remote herdr, again
 #   herdr-agent cmux-restart        add cmux's restart entries (formerly `install`); approve
 #                                   them in cmux Settings
+#   herdr-agent resume claude <id> [--profile default|<label>|<folder>]
+#                                   what herdr types into a restored Claude pane: Claude on the
+#                                   account its record names, with cmux's hooks; --profile is your
+#                                   answer when there's no record, and is recorded first
+#   herdr-agent accounts            confirm each running Claude conversation's account, once
+#   herdr-agent claude-hook         add the one SessionStart entry to ~/.claude/settings.json
+#                                   (the install runs it); hook-session is what it runs
 #   herdr-agent check               prove the herdr steps in a throwaway session
 #
 # Install (from a herdr-rbf checkout; runs from the copy, not the checkout)
@@ -64,10 +71,13 @@
 #     claude and codex outside cmux (cmux's wrappers route them; pi and agy always go)
 #   In the tab, Ctrl+B then q detaches and the agent keeps running; Ctrl+B Ctrl+B sends
 #   Ctrl+B. For herdr's full view and keybindings: herdr session attach <session>
-#   After a cmux restart, a tab that showed an agent shows it again: cmux resumes the
-#   agent, or reruns `herdr-agent attach --restore` for tabs attached by hand, and for pi
-#   and agy. The launcher notes each tab's pane when it attaches; if that pane is gone
-#   (a reboot), the restore starts the agent's session again.
+#   After a cmux restart, a tab that showed an agent shows it again. For claude, herdr's own
+#   resume starts the conversation (`herdr-agent resume`, once, on its recorded account) and the
+#   tab only reattaches: `herdr-agent attach --restore`, or cmux's replay of `claude --resume`,
+#   finds the conversation by its id and never starts claude. For codex, pi and agy, cmux
+#   resumes the agent or reruns `herdr-agent attach --restore`; the launcher notes each tab's
+#   pane when it attaches, and if that pane is gone (a reboot) the restore starts the agent's
+#   session again.
 #   A tab running `herdr --remote <host>` comes back too: the herdr function in .zshrc
 #   notes what it ran, and the restore runs it again. If the host can't be reached then,
 #   the tab shows ssh's reason and drops to its shell. Status from agents on the remote
@@ -100,7 +110,7 @@
 # Known gaps
 #   An agent cmux saved before herdr-agent existed restores outside herdr, because cmux
 #     reuses the program path it saved. Exit it and start it again once. Same for a pi or
-#     agy session started before this launcher began claiming their launches.
+#     agy session, or a Claude herdr resumed, from before this launcher claimed those starts.
 #   agy's hooks name cmux themselves, with nothing to point them elsewhere, so agy's
 #     status still goes to the tab it started in. Its status has also landed on another
 #     workspace's row; a process ID cmux recorded and something else reused explains that.
@@ -111,10 +121,13 @@
 #     a bare claude --resume, a name several conversations share, or /resume in Claude.
 #     herdr-agent ps shows copies as panes with the same tab name.
 
+# cmux's claude wrapper hands its restore token (CMUX_AGENT_RESTORE_LAUNCH) on to this launcher only when
+# the first 160 lines of this file hold "exec " or "command ": keep these words here, near the top (exec command)
 emulate -R zsh
 # no_bg_nice: zsh would start the server at a lower priority, and every agent with it
 setopt extended_glob no_bg_nice
-zmodload zsh/system zsh/zselect zsh/parameter 2>/dev/null
+zmodload zsh/system zsh/zselect zsh/parameter zsh/datetime 2>/dev/null
+zmodload -F zsh/stat b:zstat 2>/dev/null
 
 self=${0:A}
 invoked=${0:t}
@@ -125,13 +138,19 @@ state_dir=${HERDR_AGENT_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr-a
 # process carries this marker (cmux-rbf restart commands, `~/.config/cmux`)
 restart_id=herdr-agent-attach
 cmux_restart_file=$HOME/.config/cmux/restart-commands.json
-herdr=${commands[herdr]:-$HOME/.local/bin/herdr}
+# HERDR_AGENT_HERDR: the install names the herdr it just built, so a herdr ahead of it on PATH is never run
+herdr=${HERDR_AGENT_HERDR:-${commands[herdr]:-$HOME/.local/bin/herdr}}
 herdr_config=${XDG_CONFIG_HOME:-$HOME/.config}/herdr
 
 warn() { print -ru2 -- "herdr-agent: $*" }
 die() { warn "$@"; exit 1 }
 # open failure: reason line, then the line telling how to get plain herdr
 open_fail() { warn "$1"; die "nothing opened. For plain herdr: command herdr" }
+# where a server's start was logged, on two lines: the folder, then the file
+server_log_lines() {
+  print -ru2 -- "  Its log, in ${herdr_config/#$HOME/~}/sessions/$1/:"
+  print -ru2 -- "  herdr-agent-server.log"
+}
 # an agent launch ends the same failure with its own advice (it reads `launch`'s local `agent`)
 launch_cap_fail() { die "$1, or run without herdr: HERDR_AGENT=off $agent" }
 nap() { zselect -t ${1:-10} 2>/dev/null || true }  # centiseconds
@@ -473,6 +492,12 @@ claim_launch() {
   esac
   # a record for another agent is the surrounding one's (an agent starting an agent)
   [[ ${CMUX_AGENT_LAUNCH_KIND:-} == $kind && -n ${CMUX_AGENT_LAUNCH_ARGV_B64:-} ]] && return 0
+  claim_link $kind $agent "$@"
+}
+
+claim_link() {
+  local kind=$1 agent=$2
+  shift 2
   export CMUX_AGENT_LAUNCH_KIND=$kind
   export CMUX_AGENT_LAUNCH_EXECUTABLE=$links/$agent
   export CMUX_AGENT_LAUNCH_ARGV_B64=$(print -rN -- $links/$agent "$@" | base64 | tr -d '\n')
@@ -491,8 +516,18 @@ claude_json_checks='
         (.value | type == "string" and startswith("/") and index("\u0000") == null)) or
       (.kind == "unknown" and keys == ["kind", "reason"] and
         (.reason == "unrecorded" or .reason == "unsupported-context" or
-         .reason == "auth-override" or .reason == "write-failed"))
+         .reason == "auth-override" or .reason == "write-failed" or
+         .reason == "skipped" or .reason == "unreachable"))
     );
+  def record:
+    type == "object" and .version == 1 and (.conversation_id | identifier) and
+    (.claude_config | config) and (.at | type == "string") and
+    (.recorded == "session-start" or .recorded == "confirmed" or .recorded == "resume") and
+    ((.last_pane // null) == null or
+      (.last_pane | type == "object" and (.session | identifier) and (.pane | identifier) and
+        (.terminal_id | identifier))) and
+    ((.cmux_cli // null) == null or (.cmux_cli | plain and startswith("/"))) and
+    ((.cmux_socket // null) == null or (.cmux_socket | plain and startswith("/")));
 '
 
 # Recovery treats unavailable or malformed observations as uncertainty. Normal
@@ -523,23 +558,6 @@ claude_panes() {
       ([.[].terminal_id] | length == (unique | length)) and
       ([.[].pane_id] | length == (unique | length))
     then . else error(\"invalid panes\") end" <<< "$response" 2>/dev/null
-}
-
-# A restored command can cross cmux's wrapper before returning to launch().
-# Keep the no-guess policy across that boundary instead of find_running's
-# permissive attach. The marker is consumed before any agent environment is saved.
-claude_recovery_no_live_copy() {
-  local id=$1 observed session live
-  local -a sessions
-  observed=$(claude_running_sessions) || claude_restore_error "$id" continuity
-  sessions=(${(f)observed})
-  for session in "${sessions[@]}"; do
-    live=$(claude_panes "$session") || claude_restore_error "$id" continuity
-    if jq -e --arg id "$id" 'any(.agent_session.value == $id)' \
-      <<< "$live" >/dev/null; then
-      claude_restore_error "$id" continuity
-    fi
-  done
 }
 
 claude_launch_config() {
@@ -605,57 +623,893 @@ save_claude_binding() {
     'length == 1 and .[0] == $expected' "$file" >/dev/null 2>&1
 }
 
-claude_restore_error() {
-  local id=$1 reason=$2 profile=${3:-} target="this tab"
-  [[ -z $id ]] || target="Claude session $id"
-  case $reason in
-    (unknown)
-      warn "can't restore $target: original account profile is unknown"
-      print -ru2 -- 'Resume this conversation manually with the intended account.' ;;
-    (unavailable)
-      warn "can't restore $target: saved account profile is unavailable"
-      [[ -z $profile ]] || { print -rnu2 -- 'Profile: '; jq -nr --arg p "$profile" '$p | @json' >&2; }
-      print -ru2 -- 'Restore access to the saved profile, then retry.' ;;
-    (override)
-      warn "can't restore $target: an authentication override is set"
-      print -ru2 -- 'Retry from a shell without authentication overrides for the saved profile.' ;;
-    (continuity)
-      warn "can't restore $target: its terminal identity changed"
-      print -ru2 -- 'Attach the running pane deliberately, or resume with the intended account.' ;;
-    (*)
-      warn "can't restore this tab: its saved record is invalid or unsupported"
-      print -ru2 -- 'Resume the conversation manually with the intended account.' ;;
-  esac
+# a tab's note that can't be read: the restart never guesses from it
+claude_note_invalid() {
+  print -ru2 -- "herdr-agent: this tab's note can't be read."
+  print -ru2 -- "  Show one here: herdr-agent attach"
   exit 1
 }
 
+# ---------------------------------------------------------------------------------------
+# The account record, and what comes back after a restart.
+# herdr's own resume is the only thing that starts a Claude conversation after a restart: it
+# types `herdr-agent resume claude <id>` (cmd_resume) into the restored pane. The account comes
+# from claude-accounts/<id>.json, keyed by the conversation id (a terminal id is renumbered by
+# a restart, a pane id names a place), and never from a tab's shell. cmux's tabs only
+# reattach (restore_tab). No usable record: the pane is a shell and one line, never a guess.
+# ---------------------------------------------------------------------------------------
+accounts_dir=$state_dir/claude-accounts
+# The herdr session this pane belongs to: herdr leaves HERDR_SESSION out of its `default` session, and an
+# empty unquoted word would vanish from an argument list
+pane_session() {
+  [[ -n ${HERDR_PANE_ID:-} ]] && print -r -- ${HERDR_SESSION:-default}
+  return 0
+}
+# the cmux that gets Claude's hooks when a record names none
+cmux_app_bin=${HERDR_AGENT_CMUX_FALLBACK:-/Applications/cmux RBF.app/Contents/Resources/bin/cmux}
+
+claude_id_ok() {
+  [[ ${1:-} == [0-9a-f](#c8)-[0-9a-f](#c4)-[0-9a-f](#c4)-[0-9a-f](#c4)-[0-9a-f](#c12) ]]
+}
+
+# the record, when it's a valid one for this id: private, ours, not a link
+account_read() {
+  local file=$accounts_dir/$1.json
+  claude_id_ok $1 && [[ -f $file && ! -L $file && -O $file && ! -L $accounts_dir ]] || return 1
+  jq -cse "$claude_json_checks
+    if length == 1 and (.[0] | record) and .[0].conversation_id == \$id
+    then .[0] else error(\"invalid record\") end" --arg id $1 $file 2>/dev/null
+}
+
+# ok | missing | invalid
+account_state() {
+  local file=$accounts_dir/$1.json
+  claude_id_ok $1 || { print -r -- invalid; return 0 }
+  [[ -e $file || -L $file ]] || { print -r -- missing; return 0 }
+  if account_read $1 >/dev/null; then print -r -- ok; else print -r -- invalid; fi
+}
+
+# account_update <id> <jq filter> [jq args]: change the record (an empty one when none is
+# readable) and publish it whole. The filter sees the old record
+account_update() {
+  local id=$1 filter=$2 old body
+  shift 2
+  claude_id_ok $id || return 1
+  old=$(account_read $id) || old='{}'
+  body=$(jq -c --arg id $id --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$@" \
+    ".version = 1 | .conversation_id = \$id | .at = \$at | $filter" <<<$old) || return 1
+  write_private_json $accounts_dir/$id.json "$body"
+}
+
+# The cmux a record remembers, from the environment writing it: its program and the socket its hooks reach it
+# by. A restored pane has neither, and cmux's own default socket can belong to another app build. A write
+# with no cmux in its environment keeps what the record already holds
+cmux_env_bin() {
+  local b=${HERDR_AGENT_CMUX_BIN:-${CMUX_BUNDLED_CLI_PATH:-}}
+  [[ $b == /* && $b != *[[:cntrl:]]* && -x $b ]] && print -r -- $b
+  return 0
+}
+cmux_env_socket() {
+  local k=${CMUX_SOCKET_PATH:-}
+  [[ $k == /* && $k != *[[:cntrl:]]* ]] && print -r -- $k
+  return 0
+}
+
+# account_save <id> <config> <session-start|confirmed>
+account_save() {
+  account_update $1 '.claude_config = $c | .recorded = $r | (if $b != "" then .cmux_cli = $b else . end)
+    | (if $k != "" then .cmux_socket = $k else . end)' \
+    --argjson c "$2" --arg r $3 --arg b "$(cmux_env_bin)" --arg k "$(cmux_env_socket)"
+}
+
+# Where this conversation last ran in herdr, for a tab to find a pane that holds no conversation id
+# (a shell after a refusal). A record that doesn't exist yet starts as unknown/unrecorded
+account_note_pane() {
+  account_update $1 '.last_pane = {session: $s, pane: $p, terminal_id: $t}
+    | .claude_config //= {kind: "unknown", reason: "unrecorded"} | .recorded //= "resume"' \
+    --arg s $2 --arg p $3 --arg t $4
+}
+
+# The short label of an account, in every line and in --profile: the profile folder's name without
+# its leading <n>- and from its last _ on, cut to 16 cells
+profile_label() {
+  local name=${1:t} label
+  name=${name#<->-}
+  label=${name%_*}
+  [[ -n $label ]] || label=${1:t}
+  (( $#label > 16 )) && label="${label[1,15]}…"
+  print -r -- $label
+}
+
+# the explicit profile folders any record or binding names, one per line
+known_profiles() {
+  local -a files=($state_dir/claude-launch/*.json(N) $accounts_dir/*.json(N))
+  (( $#files )) || return 0
+  # one record per line: each line is parsed on its own, so an unparseable file costs only itself
+  jq -rR 'try (fromjson | .claude_config? | select(type == "object" and .kind == "explicit") | .value) catch empty' $files 2>/dev/null |
+    LC_ALL=C sort -u
+}
+
+# profile_choices [extra folders]: profile_dirs and profile_labels, side by side. Two folders
+# that give one label both use their full folder name
+profile_choices() {
+  local -a all base same
+  local i label
+  all=(${(f)"$(known_profiles)"} "$@")
+  profile_dirs=(${(u)all:#})
+  base=()
+  for i in $profile_dirs; do base+=($(profile_label $i)); done
+  profile_labels=($base)
+  for (( i = 1; i <= $#profile_dirs; i++ )); do
+    # a literal comparison: a pattern match would read a label's own characters as a pattern
+    same=()
+    for label in $base; do [[ $label == "${base[i]}" ]] && same+=($label); done
+    (( $#same > 1 )) && profile_labels[i]=${profile_dirs[i]:t}
+  done
+}
+
+# the label a config shows as: default, a label, or unknown
+config_label() {
+  local config=$1 kind value i
+  kind=$(jq -r '.kind' <<<$config 2>/dev/null)
+  case $kind in
+    (unset) print -r -- default ;;
+    (explicit)
+      value=$(jq -jr '.value' <<<$config; print -rn -- .)
+      value=${value%.}
+      profile_choices $value
+      i=${profile_dirs[(Ie)$value]}
+      (( i )) && print -r -- ${profile_labels[i]} || print -r -- $(profile_label $value) ;;
+    (*) print -r -- unknown ;;
+  esac
+}
+
+# default | <label> | <absolute folder> -> a config; nothing when it names no account
+config_for_profile() {
+  local arg=$1 i
+  [[ $arg != *[[:cntrl:]]* ]] || return 1
+  case $arg in
+    (default) print -r -- '{"kind":"unset"}'; return 0 ;;
+    (/*) jq -cn --arg v $arg '{kind: "explicit", value: $v}'; return 0 ;;
+  esac
+  profile_choices
+  for (( i = 1; i <= $#profile_dirs; i++ )); do
+    if [[ $arg == ${profile_labels[i]} || $arg == ${profile_dirs[i]:t} ]]; then
+      jq -cn --arg v ${profile_dirs[i]} '{kind: "explicit", value: $v}'
+      return 0
+    fi
+  done
+  return 1
+}
+
+# default | label | label ... , as the lines print it
+profile_labels_text() {
+  local -a l
+  profile_choices "$@"
+  l=(default $profile_labels)
+  print -r -- ${(j: | :)l}
+}
+
+# $2 fits in $1 cells, with … where it was cut
+cut_to() {
+  local width=$1 text=$2
+  (( $#text > width )) && text="${text[1,width-1]}…"
+  print -r -- $text
+}
+
+# A conversation's title, so a line says which one it means: its custom title (/rename), else
+# the title Claude gave it, else its first prompt line, cut to 34 cells;
+# nothing when its transcript isn't there
+claude_title() {
+  local id=$1 title line
+  local -a files
+  claude_id_ok $id || return 0
+  files=($HOME/.claude/projects/*/$id.jsonl(N))
+  (( $#files )) || return 0
+  line=$(grep -F '"type":"custom-title"' -- $files[1] 2>/dev/null | tail -1)
+  [[ -z $line ]] || title=$(jq -r '.customTitle // empty' <<<$line 2>/dev/null)
+  # the title Claude gave it, as cmux's tab shows it
+  if [[ -z $title ]]; then
+    line=$(grep -F '"type":"ai-title"' -- $files[1] 2>/dev/null | tail -1)
+    [[ -z $line ]] || title=$(jq -r '.aiTitle // empty' <<<$line 2>/dev/null)
+  fi
+  # a slash command's wrapper (<local-command-caveat>, <command-name>) or a `!` command (<bash-input>) isn't a prompt
+  if [[ -z $title ]]; then
+    title=$(grep -F '"type":"user"' -- $files[1] 2>/dev/null | head -50 | jq -rs '
+      map(.message.content? | if type == "string" then .
+          elif type == "array" then ((map(select(.type? == "text") | .text) | first) // "") else "" end)
+      | map(select(length > 0 and (test("^<((local-)?command-|bash-)") | not))) | first // empty' 2>/dev/null)
+  fi
+  title=${title%%$'\n'*}
+  title=${title//[[:cntrl:]]/ }
+  cut_to 34 $title
+}
+
+# the first line of every line about one conversation: its title (or a plain name) and 8 characters of its id
+claude_head() {
+  local title
+  [[ -n ${claude_named:-} && $claude_named == $1 ]] && return 0
+  title=$(claude_title $1)
+  if [[ -n $title ]]; then
+    print -ru2 -- "herdr-agent: $title (${1[1,8]})"
+  else
+    print -ru2 -- "herdr-agent: Claude conversation ${1[1,8]}"
+  fi
+}
+
+# the command that brings a conversation back, split so it pastes as one at any width
+claude_resume_lines() {
+  local profile=$2 line word out
+  print -ru2 -- '    herdr-agent resume claude \'
+  print -ru2 -- "      $1 \\"
+  line="      --profile $profile"
+  if (( $#line <= 58 )); then
+    print -ru2 -- $line
+    return
+  fi
+  # a list of accounts too long for one line: --profile ends its line, the list follows, wrapped
+  print -ru2 -- '      --profile \'
+  out=
+  for word in ${(s: | :)profile}; do
+    if [[ -z $out ]]; then out="        $word"
+    elif (( $#out + 3 + $#word <= 58 )); then out+=" | $word"
+    else print -ru2 -- "$out |"; out="        $word"
+    fi
+  done
+  print -ru2 -- $out
+}
+
+claude_no_record() {
+  claude_head $1
+  print -ru2 -- "  didn't restart: no saved account. Resume it on the"
+  print -ru2 -- "  account you want:"
+  claude_resume_lines $1 "<$(profile_labels_text)>"
+}
+
+# invalid | unavailable <folder> | override: why a record can't restart its conversation
+claude_pane_refusal() {
+  local id=$1 reason=$2
+  claude_head $id
+  case $reason in
+    (invalid)
+      print -ru2 -- "  can't restore: its saved record is invalid"
+      print -ru2 -- "  Resume it on the account you want:"
+      claude_resume_lines $id "<$(profile_labels_text)>" ;;
+    (unavailable)
+      print -ru2 -- "  can't restore: saved account profile is unavailable"
+      print -rnu2 -- '  Profile: '
+      jq -nr --arg p "$3" '$p | @json' >&2
+      print -ru2 -- "  Restore access to the saved profile, then retry." ;;
+    (override)
+      print -ru2 -- "  can't restore: an authentication override is set"
+      print -ru2 -- "  Retry from a shell without authentication overrides." ;;
+  esac
+}
+
+# Every pane, in every running session, whose saved conversation is $1: "<session> <terminal> <pane>".
+# Status 2 when herdr can't say: that's uncertainty, never "none"
+claude_find_panes() {
+  local id=$1 observed session live
+  local -a sessions
+  observed=$(claude_running_sessions) || return 2
+  sessions=(${(f)observed})
+  for session in $sessions; do
+    live=$(claude_panes $session) || return 2
+    jq -r --arg s $session --arg id $id \
+      '.[] | select(.agent_session.value == $id) | "\($s) \(.terminal_id) \(.pane_id)"' <<<$live
+  done
+}
+
+# The pane the record last saw the conversation in, when a live pane matches its session, pane
+# and terminal id exactly: "<session> <terminal> <pane>". A public pane id alone never counts
+claude_last_pane() {
+  local record session pane terminal live
+  record=$(account_read $1) || return 1
+  session=$(jq -r '.last_pane.session // empty' <<<$record)
+  pane=$(jq -r '.last_pane.pane // empty' <<<$record)
+  terminal=$(jq -r '.last_pane.terminal_id // empty' <<<$record)
+  [[ -n $session && -n $pane && -n $terminal ]] || return 1
+  (( ${${(f)"$(claude_running_sessions)"}[(Ie)$session]} )) || return 1
+  live=$(claude_panes $session) || return 1
+  jq -e --arg p $pane --arg t $terminal 'any(.[]; .pane_id == $p and .terminal_id == $t)' <<<$live >/dev/null || return 1
+  print -r -- "$session $terminal $pane"
+}
+
+# running | stopped | missing: whether herdr lists the session, and has a server for it
+session_state() {
+  herdr_cli session list --json 2>/dev/null |
+    jq -r --arg s $1 'first(.sessions[]? | select(.name == $s) | if .running then "running" else "stopped" end) // "missing"'
+}
+
+# A saved session's server, started under launch's lock so two starts can't race: herdr's resume
+# then runs for the session's conversations
+start_saved_server() {
+  local session=$1 lock=$state_dir/locks/$1.lock lockfd rc=0
+  { mkdir -p -- ${lock:h} && : >>$lock } 2>/dev/null || { warn "couldn't make the lock for $session's server"; return 1 }
+  zsystem flock -t 30 -f lockfd $lock 2>/dev/null || { warn "couldn't lock the start of $session's server"; return 1 }
+  server_running $session || start_server $session die || rc=1
+  zsystem flock -u $lockfd
+  (( rc == 0 )) || { warn "herdr's $session server didn't start."; server_log_lines $session }
+  return $rc
+}
+
+# This pane, as the record's last_pane: a tab finds a shell with no conversation id by it
+claude_save_last_pane() {
+  local session=$(pane_session) pane=${HERDR_PANE_ID:-} terminal
+  [[ -n $session && -n $pane ]] || return 0
+  terminal=$(h $session pane list 2>/dev/null | jq -r --arg p $pane 'first(.result.panes[] | select(.pane_id == $p) | .terminal_id) // empty')
+  [[ -n $terminal ]] && account_note_pane $1 $session $pane $terminal
+  return 0
+}
+
+# cmux's hook settings for Claude, as one JSON object in REPLY; empty when cmux can't give them
+claude_hook_settings() {
+  REPLY=
+  local out
+  [[ -x ${1:-} ]] || return 1
+  out=$(/usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec: $!\n"' 5 $1 hooks claude inject-settings 2>/dev/null) || return 1
+  jq -e 'type == "object"' <<<$out >/dev/null 2>&1 || return 1
+  REPLY=$out
+}
+
+# the cmux program and socket of the newest record whose program runs and whose socket is live, so the hooks
+# never point at a cmux build that isn't running: "<program>\t<socket>"
+newest_cmux_record() {
+  local f cli sock
+  for f in $accounts_dir/*.json(N.om[1,40]); do
+    cli=$(jq -r '.cmux_cli // empty' $f 2>/dev/null)
+    sock=$(jq -r '.cmux_socket // empty' $f 2>/dev/null)
+    [[ -n $cli && -x $cli && -n $sock && -S $sock ]] || continue
+    print -r -- "$cli"$'\t'"$sock"
+    return 0
+  done
+  return 1
+}
+
+# cmux's lifecycle hooks (Stop, Notification, ...) do nothing unless CMUX_SURFACE_ID is set in Claude's own
+# environment: they test it before the hook shim could set it. A restored pane has none, so give it the tab
+# that showed this pane last, from panes/<session>.<pane>; a tab keeps its id across a cmux restart, and the shim
+# points the hooks at the tab showing the pane once it attaches again. No note, no tab, no variable
+claude_pane_tab() {
+  local socket=${1:-} session=$(pane_session) line
+  local note=$state_dir/panes/$session.${HERDR_PANE_ID:-}
+  local -a f
+  [[ -n $session && -r $note ]] || return 0
+  line=$(< $note) || return 0
+  # split keeping empty fields: `read` with IFS=tab would shift the process id into the workspace
+  f=("${(@ps:\t:)line}")
+  [[ ${f[1]:-} == [[:xdigit:]-]## ]] || return 0
+  export CMUX_SURFACE_ID=${f[1]}
+  [[ ${f[2]:-} == [[:xdigit:]-]## ]] && export CMUX_WORKSPACE_ID=${f[2]}
+  # the hooks name this socket when set, else cmux's own default, which belongs to another app build for a tagged one
+  # only a live one: a dead path would fail the hook where cmux's own lookup might still succeed
+  [[ -z $socket || ! -S $socket ]] || export CMUX_SOCKET_PATH=$socket
+  return 0
+}
+
+# `herdr-agent resume claude <id> [--profile default|<label>|<folder>]`: what herdr types into a
+# restored Claude pane, and what a refusal tells you to run. In a pane it starts Claude on the
+# recorded account with cmux's hooks; --profile is your answer, recorded first. Every refusal
+# exits 0, so the pane is a usable shell
+resume_usage() {
+  print -ru2 -- 'herdr-agent: usage: herdr-agent resume claude <id> \'
+  print -ru2 -- '  [--profile default|<label>|<folder>]'
+  exit 1
+}
+
+cmd_resume() {
+  local agent=${1:-} id=${2:-} profile= have=0 config state record kind profile_dir real cmux socket donor
+  local -a rest
+  [[ $agent == claude ]] || resume_usage
+  # the id first: a malformed one reads and writes nothing, whatever follows it
+  claude_id_ok $id || { warn "not a Claude conversation id; nothing changed"; exit 0 }
+  rest=("${@:3}")
+  case ${rest[1]:-} in
+    (--profile)
+      (( $#rest == 2 )) && [[ -n ${rest[2]} ]] ||
+        resume_usage
+      profile=${rest[2]} have=1 ;;
+    ('') (( $#rest == 0 )) || resume_usage ;;
+    (*) resume_usage ;;
+  esac
+  (( $+commands[jq] )) || die "resume needs jq"
+  if (( have )); then
+    config=$(config_for_profile $profile) ||
+      { warn "no account called $profile."; print -ru2 -- "  Use $(profile_labels_text), or a folder"; exit 1 }
+  fi
+  # In a cmux tab Claude starts through cmux's wrapper, which adds its hooks and hands back to
+  # launch: one herdr pane on that profile, the tab attached, the record replaced as your own
+  # (kind typed). Without a tab, or inside herdr, the verb starts Claude itself below
+  if ! inside_herdr && [[ ${CMUX_SURFACE_ID:-} == [[:xdigit:]-]## ]] &&
+    [[ ${commands[claude]:-} == */cmux-cli-shims/* || ${commands[claude]:-} == */Contents/Resources/bin/claude ]]; then
+    if (( ! have )); then
+      record=$(account_read $id) && config=$(jq -c .claude_config <<<$record)
+    fi
+    if [[ -z ${config:-} ]] || [[ $(jq -r .kind <<<$config) == unknown ]]; then
+      claude_no_record $id
+      exit 0
+    fi
+    kind=$(jq -r .kind <<<$config)
+    export HERDR_AGENT_LAUNCH_KIND=typed HERDR_AGENT_LAUNCH_TARGET=$id
+    if [[ $kind == explicit ]]; then
+      export CLAUDE_CONFIG_DIR=$(jq -jr .value <<<$config; print -rn -- .)
+      CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR%.}
+    else
+      unset CLAUDE_CONFIG_DIR
+    fi
+    exec claude --resume $id
+  fi
+  if (( have )); then
+    # your answer is the account, saved or not: a failed save still starts Claude on it, and warns
+    account_save $id $config confirmed || warn "couldn't save the account; starting anyway"
+    record=$(account_read $id) || record='{}'
+  else
+    state=$(account_state $id)
+    case $state in
+      (missing) claude_no_record $id; claude_save_last_pane $id; exit 0 ;;
+      (invalid) claude_pane_refusal $id invalid; claude_save_last_pane $id; exit 0 ;;
+    esac
+    record=$(account_read $id)
+    config=$(jq -c .claude_config <<<$record)
+  fi
+  kind=$(jq -r .kind <<<$config)
+  if [[ $kind == unknown ]]; then
+    claude_no_record $id
+    claude_save_last_pane $id
+    exit 0
+  fi
+  if [[ -n ${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_OAUTH_TOKEN:-} ]]; then
+    claude_pane_refusal $id override
+    claude_save_last_pane $id
+    exit 0
+  fi
+  if [[ $kind == explicit ]]; then
+    # the sentinel keeps trailing newlines that command substitution strips
+    profile_dir=$(jq -jr '.value' <<<$config; print -rn -- .)
+    profile_dir=${profile_dir%.}
+  else
+    profile_dir=$HOME/.claude
+  fi
+  if [[ ! -d $profile_dir || ! -r $profile_dir || ! -x $profile_dir ]]; then
+    claude_pane_refusal $id unavailable $profile_dir
+    claude_save_last_pane $id
+    exit 0
+  fi
+  real=$(find_real claude) || die "can't find claude on PATH"
+  # cmux's hooks, from the cmux RBF the record names; never whichever cmux is on PATH, which can be another app
+  cmux=$(jq -r '.cmux_cli // empty' <<<$record)
+  socket=$(jq -r '.cmux_socket // empty' <<<$record)
+  if [[ ! -x $cmux ]]; then
+    # a record made without a cmux around (your answer in a pane): the newest record that has one. Hooks only, never the account
+    if donor=$(newest_cmux_record); then
+      cmux=${donor%%$'\t'*}
+      socket=${donor#*$'\t'}
+    else
+      cmux=$cmux_app_bin
+      socket=
+    fi
+  fi
+  local -a settings=()
+  if claude_hook_settings $cmux; then
+    settings=(--settings $REPLY)
+    export CMUX_CLAUDE_HOOK_CMUX_BIN=$cmux
+    route_hooks claude
+    claude_pane_tab "$socket"
+  else
+    warn "no cmux found; Claude starts without hooks"
+  fi
+  if [[ $kind == explicit ]]; then export CLAUDE_CONFIG_DIR=$profile_dir; else unset CLAUDE_CONFIG_DIR; fi
+  # no cmux wrapper claims this start, and a server started by plain `herdr` can pass on another's claim.
+  # Outside herdr Claude runs in the tab, so its own program is the one to replay
+  inside_herdr && claim_link claude claude --resume $id
+  export HERDR_AGENT_LAUNCH_KIND=resume HERDR_AGENT_LAUNCH_TARGET=$id
+  exec $real $settings --resume $id
+}
+
+# ---------------------------------------------------------------------------------------
+# Claude's SessionStart hook (share/herdr-agent/hook-session runs this), the one-time account
+# question, and the install's two steps for them.
+# ---------------------------------------------------------------------------------------
+
+# Is the process that runs this hook not a pane's own interactive Claude? A subagent has an
+# agent_id in the hook's input and never gets here; this catches a `claude -p` and a Claude
+# nested in another Claude: either would rewrite its pane's record, command and tab note
+claude_hook_skips() {
+  local pid=$PPID n=0 claudes=0 line ppid cmd word nearest=
+  while (( pid > 1 && n++ < 16 )); do
+    line=$(/bin/ps -o ppid=,command= -p $pid 2>/dev/null) || break
+    line=${line##[[:space:]]#}
+    [[ -n $line ]] || break
+    ppid=${line%% *}
+    cmd=${line#* }
+    [[ $cmd == *herdr*\ server* ]] && break
+    word=${cmd%% *}
+    if [[ ${word:t} == claude ]]; then
+      (( claudes++ == 0 )) && nearest=$cmd
+    fi
+    [[ $ppid == <-> ]] || break
+    pid=$ppid
+  done
+  (( claudes > 1 )) && return 0
+  for word in ${(z)nearest}; do
+    one_shot claude ${(Q)word} && return 0
+  done
+  return 1
+}
+
+# the tab showing this pane now gets the conversation id this pane runs, so after /clear a restart
+# still finds it. Only when panes/<session>.<pane> names that tab with a live attach process, and
+# the tab's note is for this very pane
+claude_note_follow_pane() {
+  local id=$1 session=$(pane_session) pane=${HERDR_PANE_ID:-} line note body
+  local -a f
+  [[ -n $session && -n $pane && -r $state_dir/panes/$session.$pane ]] || return 0
+  line=$(< $state_dir/panes/$session.$pane) || return 0
+  # split on tabs and keep empty fields: `read` with IFS=tab would merge them
+  f=("${(@ps:\t:)line}")
+  [[ ${f[1]:-} == [[:xdigit:]-]## && ${f[3]:-} == <-> ]] && kill -0 ${f[3]} 2>/dev/null || return 0
+  note=$state_dir/tabs/${f[1]}
+  [[ -f $note && ! -L $note ]] || return 0
+  jq -e --arg s $session --arg p $pane 'type == "object" and .version == 1 and .agent == "claude" and
+    .session == $s and .pane == $p' $note >/dev/null 2>&1 || return 0
+  body=$(jq -c --arg id $id '.id = $id' $note) || return 0
+  write_private_json $note $body
+}
+
+# A report's sequence number, in nanoseconds like herdr's own hook (time.time_ns), plus 5 seconds: herdr
+# keeps one last number per source and drops a report that isn't larger, and herdr's own hook reports the
+# same SessionStart under the same source, so ours must sort after it whichever lands first
+report_seq() { print -r -- $(( epochtime[1] * 1000000000 + epochtime[2] + 5000000000 )) }
+
+# Tell herdr the command that brings a conversation back after a restart. herdr answers `ok` even
+# when it drops a report, so only session.json shows whether it kept it
+claude_report_resume() {
+  local pane=$1 id=$2 transcript=${3:-} start=${4:-}
+  local -a extra=()
+  # herdr's own report of this start can now be the one it drops, so ours carries what that one carries
+  [[ -z $transcript ]] || extra+=(--agent-session-path $transcript)
+  [[ -z $start ]] || extra+=(--session-start-source $start)
+  /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec: $!\n"' 5 \
+    $herdr pane report-agent-session "$pane" --source herdr:claude --agent claude \
+    --seq "$(report_seq)" --agent-session-id "$id" "${extra[@]}" -- herdr-agent resume claude "$id" >/dev/null 2>&1
+}
+
+# SessionStart: record the account, report the resume command, follow the tab. Always exits 0
+cmd_hook_session() {
+  local input id src transcript kind target config state mode cmux socket
+  (( $+commands[jq] )) || return 0
+  input=$(cat) || return 0
+  [[ $(jq -r '.hook_event_name // empty' <<<$input 2>/dev/null) == SessionStart ]] || return 0
+  id=$(jq -r '.session_id // empty' <<<$input 2>/dev/null)
+  src=$(jq -r '.source // empty' <<<$input 2>/dev/null)
+  transcript=$(jq -r '.transcript_path // empty' <<<$input 2>/dev/null)
+  claude_id_ok $id || return 0
+  [[ -z $(jq -r '.agent_id // empty' <<<$input 2>/dev/null) ]] || return 0
+  claude_hook_skips && return 0
+  kind=${HERDR_AGENT_LAUNCH_KIND:-}
+  target=${HERDR_AGENT_LAUNCH_TARGET:-}
+  state=$(account_state $id)
+  # Who may write the record: only a launch you type replaces it, and a conversation with no record
+  # starts from the first environment that shows it. Herdr's own `claude --resume` and a resume
+  # typed in a pane carry no mark and never write, or the default profile would become the record
+  if [[ -n $kind && $id != $target ]]; then mode=first      # /clear, /resume or a fork in Claude, or a fresh start
+  elif [[ $kind == typed ]]; then mode=replace
+  elif [[ $kind == resume ]]; then mode=none                # herdr typed `herdr-agent resume`: the record is already right
+  elif [[ -z $kind && ( $src == startup || $src == clear ) ]]; then mode=first  # a fresh claude typed in a herdr pane, or its /clear: born on this process's account; compact keeps its id
+  else mode=none
+  fi
+  if [[ $mode == replace || ( $mode == first && $state == missing ) ]]; then
+    config=$(claude_launch_config)
+    if ! account_save $id $config session-start; then
+      claude_head $id
+      print -ru2 -- "  couldn't save its account; after a restart it comes"
+      print -ru2 -- "  back as a shell"
+    fi
+  fi
+  if [[ ${HERDR_ENV:-} == 1 && -n ${HERDR_SOCKET_PATH:-} && -n ${HERDR_PANE_ID:-} ]]; then
+    claude_report_resume "$HERDR_PANE_ID" "$id" "$transcript" "$src"
+    claude_note_follow_pane $id
+  fi
+  return 0
+}
+
+# The running Claude conversations, one line each: "<id> <session> <pane> <terminal> <tab name>".
+# A session herdr doesn't answer for gives a line "!<tab><session>" and the rest still list; a session
+# list that fails gives "!<tab>the session list"
+claude_running_conversations() {
+  local observed session live
+  local -a sessions
+  observed=$(claude_running_sessions) || { print -r -- $'!\t(session list)'; return 1 }
+  sessions=(${(f)observed})
+  for session in $sessions; do
+    live=$(claude_panes $session) || { print -r -- $'!\t'$session; continue }
+    jq -r --arg s $session '.[]
+      | select((.agent == "claude" or .agent_session.agent? == "claude") and (.agent_session.value? | type == "string"))
+      | [.agent_session.value, $s, .pane_id, .terminal_id, (.terminal_title_stripped // "" | gsub("[\\x01-\\x1f\\x7f]"; " "))] | @tsv' <<<$live
+  done
+}
+
+# conv_rows: the conversations listed, conv_failed: what couldn't be read
+claude_read_conversations() {
+  local line
+  conv_rows=() conv_failed=()
+  for line in ${(f)"$(claude_running_conversations)"}; do
+    if [[ $line == '!'$'\t'* ]]; then conv_failed+=("${line#'!'$'\t'}"); else conv_rows+=($line); fi
+  done
+}
+
+# the account a running pane's Claude runs on now, as a config; nothing when its process can't be
+# read without guessing. Only a suggestion: nothing is saved until you answer
+pane_now_config() {
+  local session=$1 pane=$2 pid env value
+  pid=$(h $session pane process-info --pane $pane 2>/dev/null | jq -r '
+    .result.process_info as $info
+    | [$info.foreground_processes[]?
+        | select(any([.name, .argv0, .argv[0]][]; . != null and (split("/")[-1] == "claude")))] as $m
+    | (([$m[] | select(.pid == $info.foreground_process_group_id)][0]
+        // [$m[] | select(.pid == $info.shell_pid)][0]
+        // (if ($m | length) == 1 then $m[0] else null end))
+       | .pid) // empty' 2>/dev/null)
+  [[ $pid == <-> ]] || return 1
+  env=$(/bin/ps eww -o command= -p $pid 2>/dev/null) || return 1
+  # a Claude in a herdr pane always carries its pane id: without it the environment wasn't shown
+  [[ $env == *' HERDR_PANE_ID='* ]] || return 1
+  if [[ $env == *' ANTHROPIC_API_KEY='[^\ ]* || $env == *' ANTHROPIC_AUTH_TOKEN='[^\ ]* ||
+    $env == *' CLAUDE_CODE_OAUTH_TOKEN='[^\ ]* ]]; then
+    return 1
+  fi
+  if [[ $env == *' CLAUDE_CONFIG_DIR='* ]]; then
+    value=${env#*' CLAUDE_CONFIG_DIR='}
+    value=${value%% [A-Za-z_][A-Za-z0-9_]#=*}
+    # a value with a space can't be told from the next word: only an absolute folder that exists counts
+    [[ $value == /* && -d $value ]] || return 1
+    jq -cn --arg v $value '{kind: "explicit", value: $v}'
+  else
+    print -r -- '{"kind":"unset"}'
+  fi
+}
+
+# the terminal's width, for lines that must fit it
+terminal_width() {
+  local w=${COLUMNS:-}
+  [[ $w == <-> ]] || w=$(/usr/bin/tput cols 2>/dev/null)
+  [[ $w == <-> && $w -gt 20 ]] || w=80
+  print -r -- $w
+}
+
+# `herdr-agent accounts`: the one-time question, for every running Claude conversation with no
+# usable record. The install asks it in a terminal; --count only prints how many it would ask about
+cmd_accounts() {
+  local count_only=0 line id i j n c=0 skipped width answer now_label label_tab header out word pc first
+  local stopped=0 state prefix
+  local -a conv_rows conv_failed
+  local -a lines f cfgs choices dirs same
+  # one entry per conversation, as parallel arrays: where it runs, its tab name, what it runs on now
+  local -a ids=() sessions=() panes=() terminals=() names=() nows=()
+  [[ ${1:-} == --count ]] && count_only=1
+  (( $+commands[jq] )) || die "accounts needs jq"
+  if (( ! count_only )) && [[ ! -t 0 || ! -t 1 ]]; then
+    die "accounts asks questions; run it in a cmux tab"
+  fi
+  # one command recovers an install that stopped early: tell herdr each running Claude's resume command first
+  (( count_only )) || cmd_claude_prep > /dev/null 2>&1
+  claude_read_conversations
+  lines=($conv_rows)
+  for line in $lines; do
+    f=("${(@ps:\t:)line}")
+    id=${f[1]}
+    claude_id_ok $id || continue
+    state=$(account_state $id)
+    [[ $state == ok && $(account_read $id | jq -r .claude_config.kind) != unknown ]] && continue
+    pc=$(pane_now_config ${f[2]} ${f[3]}) || pc=unknown
+    i=${ids[(Ie)$id]}
+    if (( i )); then
+      # a second pane holding it: two different accounts are unknown, never one of them
+      [[ ${nows[i]} == $pc ]] || nows[i]=unknown
+    else
+      ids+=($id) sessions+=(${f[2]}) panes+=(${f[3]}) terminals+=(${f[4]}) names+=("${f[5]:-claude}") nows+=("$pc")
+    fi
+  done
+  n=$#ids
+  # a session that wouldn't answer hides conversations: never the all-clear, and --count says so by its status
+  if (( count_only )); then print -r -- $n; (( $#conv_failed )) && return 4; return 0; fi
+  if (( n == 0 )); then
+    if (( $#conv_failed )); then
+      claude_unreadable_lines
+      return 4
+    fi
+    print -r -- "✓ every running Claude conversation has a saved account"
+    return 0
+  fi
+  width=$(terminal_width)
+  # the numbered choices: default, then each known folder, and each folder a pane runs on now
+  for pc in $nows; do
+    [[ $pc == unknown ]] || [[ $(jq -r .kind <<<$pc) != explicit ]] || { out=$(jq -jr .value <<<$pc; print -rn -- .); dirs+=(${out%.}) }
+  done
+  profile_choices "${dirs[@]}"
+  header="d default"
+  for (( i = 1; i <= $#profile_dirs; i++ )); do header+=" · $i ${profile_labels[i]}"; done
+  header+=" · s skip"
+  print -r -- "Which account should each running Claude come back on?"
+  out=
+  for word in ${(s: · :)header}; do
+    if [[ -z $out ]]; then out=$word
+    elif (( $#out + 3 + $#word <= width )); then out+=" · $word"
+    else print -r -- $out; out=$word
+    fi
+  done
+  print -r -- $out
+  trap 'stopped=1' INT
+  for (( i = 1; i <= n; i++ )); do
+    id=${ids[i]}
+    label_tab=${names[i]}
+    # two rows with one name: the id says which
+    same=(${(M)names:#${(b)label_tab}})
+    (( $#same > 1 )) && label_tab="$label_tab · ${id[1,8]}"
+    prefix="$i/$n  "
+    label_tab=$(cut_to $(( width - $#prefix )) $label_tab)
+    if [[ ${nows[i]} == unknown ]]; then now_label=unknown; else now_label=$(config_label ${nows[i]}); fi
+    choices=(d)
+    for (( j = 1; j <= $#profile_dirs; j++ )); do choices+=($j); done
+    [[ $now_label == unknown ]] || choices+=(s)
+    print
+    print -r -- "$prefix$label_tab"
+    print -r -- "     ${sessions[i]} · now on $now_label"
+    while true; do
+      if [[ $now_label == unknown ]]; then
+        print -rn -- "     Enter skips; or ${(j:, :)choices}: "
+      else
+        print -rn -- "     Enter keeps $now_label; or ${(j:, :)choices}: "
+      fi
+      answer=
+      # wait for input in short turns: zsh restarts a blocked read after a trapped Ctrl-C, so the flag would go unseen
+      until zselect -t 30 -r 0 2>/dev/null; do (( stopped )) && break; done
+      (( stopped )) || read -r answer || stopped=1
+      (( stopped )) && break
+      if [[ -z $answer ]]; then
+        [[ $now_label == unknown ]] && answer=s || answer=keep
+      fi
+      case $answer in
+        (keep|d|s) break ;;
+        (<->) (( answer >= 1 && answer <= $#profile_dirs )) && break ;;
+      esac
+    done
+    (( stopped )) && break
+    case $answer in
+      (s) account_update $id '.claude_config = {kind: "unknown", reason: "skipped"} | .recorded = "confirmed"' ;;
+      (d) account_save $id '{"kind":"unset"}' confirmed && (( c++ )) ;;
+      (keep) account_save $id ${nows[i]} confirmed && (( c++ )) ;;
+      (*) account_save $id "$(jq -cn --arg v ${profile_dirs[answer]} '{kind: "explicit", value: $v}')" confirmed && (( c++ )) ;;
+    esac
+    [[ $answer == s ]] || account_note_pane $id ${sessions[i]} ${panes[i]} ${terminals[i]}
+  done
+  trap - INT
+  if (( stopped )); then
+    print; print
+    print -r -- "⚠ question stopped: $c account$( (( c == 1 )) || print -rn s ) saved, $(( n - c )) still unknown"
+    print -r -- "  Ask again: herdr-agent accounts"
+    return 3
+  fi
+  print
+  skipped=$(( n - c ))
+  (( c )) && print -r -- "✓ saved $c account$( (( c == 1 )) || print -rn s ); they apply from the next restart"
+  if (( skipped == 1 )); then
+    print -r -- "⚠ 1 skipped; it comes back as a shell after a restart."
+  elif (( skipped > 1 )); then
+    print -r -- "⚠ $skipped skipped; they come back as shells after a restart."
+  fi
+  (( skipped )) && print -r -- "  Ask again: herdr-agent accounts"
+  if (( $#conv_failed )); then
+    claude_unreadable_lines
+    return 4
+  fi
+  return 0
+}
+
+# some of herdr's sessions didn't answer, so some running conversations went unseen
+claude_unreadable_lines() {
+  if [[ ${conv_failed[1]} == '(session list)' ]]; then
+    print -r -- "⚠ no answer from herdr's session list."
+    print -r -- "  No conversation was asked about."
+  elif (( $#conv_failed == 1 )); then
+    print -r -- "⚠ no answer from herdr's session ${conv_failed[1]}."
+    print -r -- "  Its conversations weren't asked about."
+  else
+    print -r -- "⚠ no answer from herdr's sessions ${(j:, :)conv_failed}."
+    print -r -- "  Their conversations weren't asked about."
+  fi
+  print -r -- "  Ask again: herdr-agent accounts"
+}
+
+# ~/.claude/settings.json holds one guarded SessionStart entry that runs the hook only while its
+# script exists, so a rollback to a tree without it leaves the entry doing nothing
+claude_settings=$HOME/.claude/settings.json
+claude_hook_entry='{"hooks":[{"type":"command","command":"f=\"$HOME/.local/share/herdr-agent/hook-session\"; [ -x \"$f\" ] && exec /bin/zsh -f \"$f\"; exit 0","timeout":10}]}'
+
+claude_hook_installed() {
+  [[ -f $claude_settings ]] &&
+    jq -e '[.hooks.SessionStart[]?.hooks[]?.command? // empty | select(type == "string" and contains("herdr-agent/hook-session"))] | length > 0' \
+      $claude_settings >/dev/null 2>&1
+}
+
+# Adds the entry when none is there, after a backup beside the file; a link is written at its
+# target, so the links the profiles use stay links. Prints `present`, or `added <backup name>`
+install_claude_hook() {
+  local file=${claude_settings:A} tmp backup stamp
+  (( $+commands[jq] )) || { warn "jq not found"; return 1 }
+  if claude_hook_installed; then
+    print -r -- present
+    return 0
+  fi
+  if [[ -e $file ]]; then
+    jq -e 'type == "object" and ((.hooks // {}) | type == "object") and ((.hooks.SessionStart // []) | type == "array")' \
+      $file >/dev/null 2>&1 || { { warn "~/.claude/settings.json isn't a JSON object;"; print -ru2 -- "  add the SessionStart hook by hand" }; return 1 }
+    stamp=$(date +%Y%m%d-%H%M%S)
+    backup=$file.bak-herdr-agent-$stamp
+    /bin/cp -p -- $file $backup || { warn "couldn't back up ~/.claude/settings.json"; return 1 }
+    tmp=$file.herdr-agent.tmp
+    /bin/cp -p -- $file $tmp &&
+      jq --indent 2 --argjson e $claude_hook_entry '.hooks.SessionStart = ((.hooks.SessionStart // []) + [$e])' $file >| $tmp &&
+      /bin/mv -f -- $tmp $file || { rm -f -- $tmp; warn "couldn't write ~/.claude/settings.json"; return 1 }
+    print -r -- "added ${backup:t}"
+  else
+    mkdir -p -- ${file:h} 2>/dev/null &&
+      jq -n --indent 2 --argjson e $claude_hook_entry '{hooks: {SessionStart: [$e]}}' >| $file ||
+      { warn "couldn't write ~/.claude/settings.json"; return 1 }
+    print -r -- "added"
+  fi
+}
+
+# The install's pass over what runs now: tell herdr each Claude pane's resume command, and give each
+# tab note that has no conversation id the one its live pane holds. It reads no account. Prints
+# "reported <n> filled <m>"
+cmd_claude_prep() {
+  local line id session pane terminal note body reported=0 filled=0 live
+  local -a lines notes
+  claude_read_conversations
+  lines=($conv_rows)
+  for line in $lines; do
+    id=${line%%$'\t'*}
+    claude_id_ok $id || continue
+    session=${${(ps:\t:)line}[2]} pane=${${(ps:\t:)line}[3]}
+    h $session pane report-agent-session $pane --source herdr:claude --agent claude \
+      --seq $(report_seq) --agent-session-id $id -- herdr-agent resume claude $id >/dev/null 2>&1 &&
+      (( reported++ ))
+  done
+  notes=($state_dir/tabs/*(N.))
+  for note in $notes; do
+    jq -e 'type == "object" and .version == 1 and .agent == "claude" and .id == ""' $note >/dev/null 2>&1 || continue
+    session=$(jq -r .session $note) terminal=$(jq -r .terminal_id $note)
+    # the exact terminal, live in that session right now: nothing else proves which conversation it is
+    for line in $lines; do
+      [[ ${${(ps:\t:)line}[2]} == $session && ${${(ps:\t:)line}[4]} == $terminal ]] || continue
+      id=${line%%$'\t'*}
+      body=$(jq -c --arg id $id '.id = $id' $note) && write_private_json $note $body && (( filled++ ))
+    done
+  done
+  print -r -- "reported $reported filled $filled"
+}
+
 tab_recovery_unavailable() {
-  warn "couldn't save Claude account context; automatic recovery is unavailable"
-  print -ru2 -- 'This pane can still be attached while it is running.'
+  warn "couldn't save this tab's account."
+  print -ru2 -- "  A restart won't bring it back; attach it while it runs."
   # If even invalidation fails, keep the created pane alive but do not attach this
   # tab under stale metadata. A later deliberate attach can retry after repair.
   if [[ -L $state_dir/tabs ]] || ! rm -f -- "$state_dir/tabs/$CMUX_SURFACE_ID" 2>/dev/null; then
     print -rnu2 -- 'Directory: '
     jq -nr --arg d "$state_dir/tabs" '$d | @json' >&2
-    die "couldn't clear this tab's old recovery record; repair its directory before attaching"
+    { warn "couldn't clear this tab's old note."; print -ru2 -- "  Repair that folder, then attach again."; exit 1 }
   fi
 }
 
 # Notes which Herdr pane this cmux tab shows. Claude notes additionally snapshot
 # the immutable launch selector, so a dead pane can resume without guessing it.
 remember_tab() {
-  local session=$1 pane=$2 terminal=$3 dir=$state_dir/tabs row context body agent
+  local session=$1 pane=$2 terminal=$3 dir=$state_dir/tabs row context body agent old_id
   [[ ${CMUX_SURFACE_ID:-} == [[:xdigit:]-]## ]] || return 0
-  if [[ -n ${claude_restoring:-} ]]; then
-    row=$(claude_panes "$session") || claude_restore_error "$claude_restore_id" continuity
-    row=$(jq -ce --arg p "$pane" --arg t "$terminal" \
-      'first(.[] | select(.pane_id == $p and .terminal_id == $t)) // empty' <<< "$row") || row=
-  else
-    row=$(h "$session" pane list 2>/dev/null | jq -ce --arg p "$pane" --arg t "$terminal" \
-      'first(.result.panes[] | select(.pane_id == $p and .terminal_id == $t)) // empty') || row=
-  fi
+  row=$(h "$session" pane list 2>/dev/null | jq -ce --arg p "$pane" --arg t "$terminal" \
+    'first(.result.panes[] | select(.pane_id == $p and .terminal_id == $t)) // empty') || row=
   if [[ -z $row ]]; then
-    [[ -z ${claude_restoring:-} ]] || claude_restore_error "$claude_restore_id" continuity
     if [[ ${claude_new_terminal:-} == "$terminal" ]] ||
       jq -e 'type == "object" and .agent == "claude"' "$dir/$CMUX_SURFACE_ID" >/dev/null 2>&1; then
       tab_recovery_unavailable
@@ -664,14 +1518,18 @@ remember_tab() {
   fi
   agent=$(jq -r '.agent_session.agent // .agent // ""' <<< "$row")
   context=$(claude_binding_config "$session" "$terminal") || return 0
-  if [[ $agent == claude || -n ${claude_restoring:-} || ${claude_new_terminal:-} == "$terminal" ]]; then
+  # the conversation this tab's note already names, when the note is a Claude one for this very pane: a pane whose
+  # session herdr cleared (a refused shell) must not turn the note into a generic one that names nothing
+  old_id=$(jq -r --arg s "$session" --arg p "$pane" \
+    'select(type == "object" and .agent == "claude" and .session == $s and .pane == $p) | .id // empty' "$dir/$CMUX_SURFACE_ID" 2>/dev/null)
+  if [[ $agent == claude || ${claude_new_terminal:-} == "$terminal" || ( -z $agent && -n $old_id ) ]]; then
     if [[ ${claude_unrecorded_terminal:-} == "$terminal" ]]; then
       context='{"kind":"unknown","reason":"write-failed"}'
     fi
     body=$(jq -cn --arg s "$session" --arg p "$pane" --arg t "$terminal" \
-      --argjson row "$row" --argjson c "$context" \
+      --argjson row "$row" --argjson c "$context" --arg old "$old_id" \
       '{version:1,session:$s,pane:$p,terminal_id:$t,agent:"claude",
-        id:($row.agent_session.value // ""),claude_config:$c}') || { tab_recovery_unavailable; return 0; }
+        id:($row.agent_session.value // $old // ""),claude_config:$c}') || { tab_recovery_unavailable; return 0; }
     write_private_json "$dir/$CMUX_SURFACE_ID" "$body" || tab_recovery_unavailable
   else
     row=$(jq -r '[.agent // "", .agent_session.value // ""] | @tsv' <<< "$row")
@@ -734,9 +1592,160 @@ remember_remote_tab() {
   rm -f -- $dir/*(Nm+30)
 }
 
+# After a restart cmux replays `claude --resume <id>` in tabs it saved. herdr's own resume starts the
+# conversation, so a replay only finds it, or says why it can't, and never starts Claude or opens a pane.
+# A server answers before it has put its panes back, so the replay keeps looking until its deadline
+claude_replay() {
+  local id=$1 session=$2 state found started= wait=$(claude_wait)
+  local -i deadline=$(( EPOCHSECONDS + wait ))
+  while :; do
+    state=$(session_state $session)
+    case $state in
+      (missing) break ;;
+      (stopped)
+        # once: the deadline counts from the start, so waiting on the lock and the socket uses none of it
+        if [[ -z $started ]]; then
+          start_saved_server $session || exit 1
+          started=1 deadline=$(( EPOCHSECONDS + wait ))
+          continue
+        fi ;;
+      (running)
+        found=$(find_running $id) || found=$(claude_last_pane_unknown $id) && claude_replay_attach $id "$found" ;;
+    esac
+    (( EPOCHSECONDS < deadline )) || break
+    claude_waiting $id $wait
+    nap 10
+  done
+  [[ -n $state ]] || { warn "couldn't read herdr's panes; nothing attached"; exit 1 }
+  claude_replay_refusal $id
+  exit 1
+}
+
+# Whether herdr's own resume is about to bring this conversation back, so a typed launch should wait for
+# it: the saved session holds it with a resume command, herdr resumes agents on restore, and the server
+# started just now, by this launch (`started`) or less than 60 s ago. herdr resumes only as its server
+# starts, and its API socket is made then. herdr keeps its default session's files one folder up
+claude_resume_due() {
+  local session=$1 id=$2 started=${3:-} dir=$herdr_config/sessions/$1
+  local -a mtime
+  [[ $session == default ]] && dir=$herdr_config
+  [[ -r $dir/session.json ]] || return 1
+  jq -e --arg id $id 'any(.. | objects | select(.agent_session?.value? == $id); .agent_resume?.argv? != null)' \
+    $dir/session.json >/dev/null 2>&1 || return 1
+  herdr_resumes_agents || return 1
+  [[ -n $started ]] && return 0
+  zstat -A mtime +mtime -- $dir/herdr.sock 2>/dev/null || return 1
+  (( EPOCHSECONDS - mtime[1] < 60 ))
+}
+
+# herdr's `[session] resume_agents_on_restore`, which is on unless its config turns it off
+herdr_resumes_agents() {
+  local line section=
+  [[ -r $herdr_config/config.toml ]] || return 0
+  while IFS= read -r line; do
+    line=${line%%\#*}
+    if [[ $line == [[:space:]]#\[*\][[:space:]]# ]]; then
+      section=${${line//[[:space:]]/}[2,-2]}
+    elif [[ $section == session && $line == [[:space:]]#resume_agents_on_restore[[:space:]]#=[[:space:]]#false[[:space:]]# ]]; then
+      return 1
+    fi
+  done < $herdr_config/config.toml
+  return 0
+}
+
+# A resume typed for a conversation herdr is bringing back: look for it until the deadline and show it
+# when it appears, saying so first if it runs on another account; return when it doesn't appear
+claude_await_resume() {
+  local id=$1 found wait=$(claude_wait)
+  local -i deadline=$(( EPOCHSECONDS + wait ))
+  while :; do
+    if found=$(find_running $id); then
+      claude_id_ok $id && claude_notice_running_account $id
+      attach ${=found} takeover
+    fi
+    # herdr's resume refused it and left a shell, which the record names
+    found=$(claude_last_pane_unknown $id) && attach ${=found} takeover
+    (( EPOCHSECONDS < deadline )) || return 1
+    claude_waiting $id $wait
+    nap 10
+  done
+}
+
+# How long a tab waits for herdr to bring a conversation back: HERDR_AGENT_REPLAY_WAIT seconds, else 30
+claude_wait() {
+  local wait=${HERDR_AGENT_REPLAY_WAIT:-30}
+  [[ $wait == <-> ]] || wait=30
+  print -r -- $wait
+}
+
+# the lines a tab shows, once, while it waits for herdr to put a conversation's pane back;
+# claude_head then leaves out the name line it already printed
+claude_waiting() {
+  [[ ${claude_named:-} == $1 ]] && return 0
+  claude_head $1
+  print -ru2 -- "  waiting for herdr to bring it back (up to $2 s)"
+  claude_named=$1
+}
+
+# Two tabs can replay one conversation: the tab that attached it last keeps it, as in a restore
+claude_replay_attach() {
+  local id=$1 found=$2
+  if ! claude_tab_wins $id ${${(z)found}[1]} ${${(z)found}[3]}; then
+    claude_head $id
+    print -ru2 -- "  is in another tab. Show it here: herdr-agent attach"
+    exit 1
+  fi
+  attach ${=found} takeover
+}
+
+# up to 2 seconds for a restored pane to hold a conversation, or the shell pane the record saw it in
+claude_find_after_start() {
+  local id=$1 tries=20 found
+  while (( tries-- > 0 )); do
+    found=$(find_running $id) && { print -r -- $found; return 0 }
+    found=$(claude_last_pane_unknown $id) && { print -r -- $found; return 0 }
+    nap 10
+  done
+  return 1
+}
+
+# the record's last pane, for a record that is `unknown`: a refusal left a shell there
+claude_last_pane_unknown() {
+  local record
+  record=$(account_read $1) && [[ $(jq -r .claude_config.kind <<<$record) == unknown ]] || return 1
+  claude_last_pane $1
+}
+
+claude_replay_refusal() {
+  local id=$1 record label
+  claude_head $id
+  print -ru2 -- "  isn't running in herdr, and cmux's restore doesn't"
+  print -ru2 -- "  start it again. Resume it on its recorded account:"
+  if record=$(account_read $id) && [[ $(jq -r .claude_config.kind <<<$record) != unknown ]]; then
+    label=$(config_label "$(jq -c .claude_config <<<$record)")
+  else
+    label="<$(profile_labels_text)>"
+  fi
+  claude_resume_lines $id $label
+}
+
+# You typed another account's claude --resume for a conversation that runs: it attaches, and says so
+claude_notice_running_account() {
+  local id=$1 record config
+  record=$(account_read $id) || return 0
+  config=$(jq -c .claude_config <<<$record)
+  [[ $(jq -r .kind <<<$config) != unknown ]] || return 0
+  [[ $(jq -cS . <<<$config) != $(claude_launch_config | jq -cS .) ]] || return 0
+  claude_head $id
+  print -ru2 -- "  is already running on its recorded account,"
+  print -ru2 -- "  $(config_label $config); showing it here. To switch accounts,"
+  print -ru2 -- "  exit it first, then run your command again."
+}
+
 launch() {
-  local agent=$1 claude_recovery=${HERDR_AGENT_CLAUDE_RESTORE:-}
-  unset HERDR_AGENT_CLAUDE_RESTORE
+  local agent=$1 token=${CMUX_AGENT_RESTORE_LAUNCH:-} replay=
+  # cmux's one-shot token for a restore replay: read once, and kept out of everything saved below
+  unset CMUX_AGENT_RESTORE_LAUNCH
   shift
   local -a args=("$@")
   local real
@@ -744,6 +1753,8 @@ launch() {
 
   here() {
     [[ -n ${1:-} ]] && warn "$1; running $agent here instead"
+    # a Claude started from another Claude's pane isn't a launch you typed
+    unset HERDR_AGENT_LAUNCH_KIND HERDR_AGENT_LAUNCH_TARGET
     exec $real "${args[@]}"
   }
 
@@ -760,22 +1771,30 @@ launch() {
 
   local rid found named
   rid=$(resume_id $agent "$@")
-  if [[ $agent == claude && $claude_recovery == 1 ]]; then
-    claude_recovery_no_live_copy "$rid"
-  elif [[ -n $rid ]] && found=$(find_running $rid); then
-    attach ${=found} takeover
-  fi
-  # `claude --resume <text>` opens Claude's picker on that text; when the text names
-  # exactly one of this folder's conversations and it already runs, open that instead
-  if [[ $agent == claude && $claude_recovery != 1 && -n $rid && $rid != [[:xdigit:]](#c8)-[[:xdigit:]](#c4)-* ]] &&
-    named=$(claude_named_session $rid) && found=$(find_running $named); then
-    attach ${=found} takeover
-  fi
-
   local root session label
   root=$(checkout_root $PWD)
   session=$(session_for $PWD)
   label=$(label_for $root)
+  # The mark the Claude's SessionStart hook reads to know who started it: a launch you typed may
+  # replace the conversation's account record; cmux's replay of a saved tab never does
+  if [[ $agent == claude ]]; then
+    local kind=typed
+    [[ -n $rid && $token == "claude:$rid" ]] && { replay=1; kind=replay }
+    export HERDR_AGENT_LAUNCH_KIND=$kind HERDR_AGENT_LAUNCH_TARGET=$rid
+    [[ -z $replay ]] || claude_replay $rid $session
+  fi
+  if [[ -n $rid ]] && found=$(find_running $rid); then
+    [[ $agent != claude ]] || ! claude_id_ok $rid || claude_notice_running_account $rid
+    attach ${=found} takeover
+  elif [[ $agent == claude ]] && claude_id_ok ${rid:-x} && found=$(claude_last_pane_unknown $rid); then
+    attach ${=found} takeover
+  fi
+  # `claude --resume <text>` opens Claude's picker on that text; when the text names
+  # exactly one of this folder's conversations and it already runs, open that instead
+  if [[ $agent == claude && -n $rid && $rid != [[:xdigit:]](#c8)-[[:xdigit:]](#c4)-* ]] &&
+    named=$(claude_named_session $rid) && found=$(find_running $named); then
+    attach ${=found} takeover
+  fi
 
   # Launch files hold the whole environment, secrets included: a private folder only
   local launch_dir=${TMPDIR:-/tmp}/herdr-agent lock=$state_dir/locks/$session.lock lockfd
@@ -784,8 +1803,29 @@ launch() {
     here "can't use $lock or $launch_dir"
   # one launch at a time per session, so two can't both start its server
   zsystem flock -t 30 -f lockfd $lock || here "couldn't lock $lock"
-  server_running $session || start_server $session launch_cap_fail ||
-    here "herdr's $session server didn't start (log: $herdr_config/sessions/$session/herdr-agent-server.log)"
+  local started=
+  if ! server_running $session; then
+    start_server $session launch_cap_fail ||
+      here "herdr's $session server didn't start (log: $herdr_config/sessions/$session/herdr-agent-server.log)"
+    started=1
+  fi
+  # A conversation herdr's saved session holds comes back through herdr's own resume, a moment after its
+  # server answers, whether this launch started the server or another tab did just now: wait for it, as a
+  # replay does, before opening a second copy. The lock stays free meanwhile, for the other tabs
+  if [[ $agent == claude ]] && claude_id_ok ${rid:-x} && claude_resume_due $session $rid $started; then
+    zsystem flock -u $lockfd
+    claude_await_resume $rid
+    zsystem flock -t 30 -f lockfd $lock || here "couldn't lock $lock"
+    if found=$(find_running $rid); then
+      zsystem flock -u $lockfd
+      attach ${=found} takeover
+    fi
+  # A server just started restores its panes and runs herdr's resume at once: a conversation this launch
+  # resumes may already hold one, so look again before opening a second
+  elif [[ -n $started && $agent == claude ]] && claude_id_ok ${rid:-x} && found=$(claude_find_after_start $rid); then
+    zsystem flock -u $lockfd
+    attach ${=found} takeover
+  fi
 
   local file=$launch_dir/$session.$agent.$$.$RANDOM
   if ! write_launch_file $file $real "$@"; then
@@ -833,8 +1873,8 @@ launch() {
     context=$(claude_launch_config)
     if ! save_claude_binding "$session" "$terminal" "$context"; then
       claude_unrecorded_terminal=$terminal
-      warn "couldn't save Claude account context; automatic recovery is unavailable"
-      print -ru2 -- 'This pane can still be attached while it is running.'
+      warn "couldn't save this tab's account."
+      print -ru2 -- "  A restart won't bring it back; attach it while it runs."
     fi
   fi
   attach "$session" "$terminal" "$pane"
@@ -1013,14 +2053,16 @@ resume_argv_for() {
   esac
 }
 
-# A known Claude note follows terminal identity, never a coincidentally reused
-# public pane name. Legacy living-pane and remote behavior remain unchanged.
+# What a tab does when cmux reruns `herdr-agent attach --restore` after a restart: show its pane again.
+# A Claude tab never starts Claude (herdr's own resume does, through `herdr-agent resume`); it
+# finds the conversation its note names, by id, and attaches. Codex, pi, agy and remote tabs
+# keep their saved pane, or start their agent again
 restore_tab() {
   local note=$state_dir/tabs/${CMUX_SURFACE_ID:-} session pane agent id terminal
-  local raw parsed context kind profile_dir live matched claude_restore_id claude_restoring session_candidate observed
+  local raw parsed kind
   local -a sessions resume_argv remote
   [[ -n ${CMUX_SURFACE_ID:-} && -f $note ]] ||
-    die "this tab has no saved herdr pane (see: herdr-agent ps, herdr-agent attach)"
+    { print -ru2 -- "herdr-agent: this tab has no saved herdr pane."; print -ru2 -- "  Show one here: herdr-agent attach"; exit 1 }
   raw=$(< "$note")
   IFS=$'\t' read -rA remote <<< "$raw"
   if [[ ${remote[1]:-} == --remote ]]; then
@@ -1032,7 +2074,7 @@ restore_tab() {
     jq -ne "$claude_json_checks \$s | identifier" --arg s "$session" >/dev/null 2>&1 &&
       jq -ne "$claude_json_checks \$p | identifier" --arg p "$pane" >/dev/null 2>&1 &&
       jq -ne "$claude_json_checks \$id | plain" --arg id "$id" >/dev/null 2>&1 ||
-      claude_restore_error '' invalid
+      claude_note_invalid
     kind=legacy
   else
     parsed=$(jq -cse "$claude_json_checks
@@ -1041,76 +2083,114 @@ restore_tab() {
         (.terminal_id | identifier) and (.id | plain) and
         (.id == \"\" or (.id | startswith(\"-\") | not)) and (.claude_config | config))
       then .[0] else error(\"invalid note\") end" "$note" 2>/dev/null) ||
-      claude_restore_error '' invalid
+      claude_note_invalid
     session=$(jq -r .session <<< "$parsed")
     pane=$(jq -r .pane <<< "$parsed")
     terminal=$(jq -r .terminal_id <<< "$parsed")
     id=$(jq -r .id <<< "$parsed")
-    context=$(jq -c .claude_config <<< "$parsed")
     agent=claude
     kind=json
   fi
-  if [[ $kind == json ]]; then
-    observed=$(claude_running_sessions) || claude_restore_error "$id" continuity
-    sessions=(${(f)observed})
-  else
-    sessions=(${(f)"$(running_sessions)"})
-  fi
-  if [[ $kind == json ]]; then
-    # A failed observation is uncertainty, not evidence that the pane is gone.
-    if (( ${sessions[(Ie)$session]} )); then
-      live=$(claude_panes "$session") || claude_restore_error "$id" continuity
-      matched=$(jq -r --arg t "$terminal" \
-        'first(.[] | select(.terminal_id == $t) | .pane_id) // empty' <<< "$live")
-      if [[ -n $matched ]]; then
-        claude_restore_id=$id
-        claude_restoring=1
-        attach "$session" "$terminal" "$matched" takeover
-      fi
-      if jq -e --arg p "$pane" 'any(.pane_id == $p)' <<< "$live" >/dev/null; then
-        claude_restore_error "$id" continuity
-      fi
-    fi
-    # The resume wrapper searches every session. Do not let it attach an
-    # unverified live copy or start a duplicate after a handoff changed its ID.
-    for session_candidate in "${sessions[@]}"; do
-      live=$(claude_panes "$session_candidate") || claude_restore_error "$id" continuity
-      if [[ -n $id ]] && jq -e --arg id "$id" \
-        'any(.agent_session.value == $id)' <<< "$live" >/dev/null; then
-        claude_restore_error "$id" continuity
-      fi
-    done
-  elif (( ${sessions[(Ie)$session]} )); then
+  [[ $agent != claude ]] || restore_claude_tab "$session" "$pane" "${terminal:-}" "$id" $kind
+  sessions=(${(f)"$(running_sessions)"})
+  if (( ${sessions[(Ie)$session]} )); then
     terminal=$(h "$session" pane list 2>/dev/null |
       jq -r --arg p "$pane" '.result.panes[] | select(.pane_id == $p) | .terminal_id')
     [[ -n $terminal ]] && attach "$session" "$terminal" "$pane" takeover
   fi
-  if [[ $agent == claude ]]; then
-    [[ $kind == json ]] || claude_restore_error "$id" unknown
-    kind=$(jq -r .kind <<< "$context")
-    [[ $kind != unknown ]] || claude_restore_error "$id" unknown
-    [[ -z ${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CODE_OAUTH_TOKEN:-} ]] ||
-      claude_restore_error "$id" override
-    if [[ $kind == explicit ]]; then
-      # The sentinel retains trailing newlines that command substitution strips.
-      profile_dir=$(jq -jr '.value' <<< "$context"; print -rn -- .)
-      profile_dir=${profile_dir%.}
-    else
-      profile_dir=$HOME/.claude
-    fi
-    [[ -d $profile_dir && -r $profile_dir && -x $profile_dir ]] ||
-      claude_restore_error "$id" unavailable "$profile_dir"
-  fi
   resume_argv_for "$agent" "$id" ||
-    die "herdr pane $pane in session $session is gone, and there's no agent session to start again"
-  warn "herdr pane $pane in session $session is gone; starting its $agent session again"
-  if [[ $agent == claude && $kind == explicit ]]; then
-    exec /usr/bin/env HERDR_AGENT_CLAUDE_RESTORE=1 "CLAUDE_CONFIG_DIR=$profile_dir" "${resume_argv[@]}"
-  elif [[ $agent == claude ]]; then
-    exec /usr/bin/env -u CLAUDE_CONFIG_DIR HERDR_AGENT_CLAUDE_RESTORE=1 "${resume_argv[@]}"
-  else
-    exec "${resume_argv[@]}"
+    { warn "herdr pane $pane ($session) is gone,"; print -ru2 -- "  with no $agent session to start again"; exit 1 }
+  warn "herdr pane $pane ($session) is gone;"
+  print -ru2 -- "  starting its $agent session again"
+  exec "${resume_argv[@]}"
+}
+
+# Among the tab notes that name a conversation, the one that attached last wins: the tab named in
+# that pane's panes/ note, else the newest note. The others stay out, so tabs don't take the pane
+# from each other. Whether this tab is the winner
+claude_tab_wins() {
+  local id=$1 session=$2 pane=$3 note line winner=
+  local -a names ordered
+  local -a notes=($state_dir/tabs/*(N.))
+  # with no notes grep would read the terminal: it gets the notes, or nothing
+  (( $#notes )) && notes=(${(f)"$(grep -l -F -- $id $notes </dev/null 2>/dev/null)"})
+  for note in $notes; do
+    if jq -e --arg id $id 'type == "object" and .agent == "claude" and .id == $id' $note >/dev/null 2>&1 ||
+      [[ $(< $note) == *$'\t'claude$'\t'$id ]]; then
+      names+=(${note:t})
+    fi
+  done
+  if [[ -r $state_dir/panes/$session.$pane ]]; then
+    line=$(< $state_dir/panes/$session.$pane)
+    winner=${${(@ps:\t:)line}[1]}
+    (( ${names[(Ie)$winner]} )) || winner=
   fi
+  if [[ -z $winner ]]; then
+    ordered=($state_dir/tabs/*(N.om:t))
+    for note in $ordered; do
+      (( ${names[(Ie)$note]} )) && { winner=$note; break }
+    done
+  fi
+  [[ -z $winner || $winner == ${CMUX_SURFACE_ID:-} ]]
+}
+
+# Claude's tab: find the conversation by id and show it, or say why not; never start Claude
+restore_claude_tab() {
+  local session=$1 pane=$2 terminal=$3 id=$4 kind=$5 state live matched rc=0 line
+  local wait=$(claude_wait)
+  local -i deadline=0
+  local -a sessions found
+  if [[ -z $id ]] || ! claude_id_ok $id; then
+    # no conversation named: a terminal that still lives is the only proof of which pane this was
+    # (a tab-separated note with no id has no terminal id to prove anything by, and a pane's location is never its identity)
+    if [[ $kind == json ]]; then
+      sessions=(${(f)"$(claude_running_sessions)"}) || { warn "couldn't read herdr's panes; nothing attached"; exit 1 }
+      if (( ${sessions[(Ie)$session]} )); then
+        live=$(claude_panes $session) || { warn "couldn't read herdr's panes; nothing attached"; exit 1 }
+        matched=$(jq -r --arg t $terminal 'first(.[] | select(.terminal_id == $t) | .pane_id) // empty' <<<$live)
+        [[ -z $matched ]] || attach $session $terminal $matched takeover
+      fi
+    fi
+    print -ru2 -- "herdr-agent: this tab's note names no Claude conversation."
+    print -ru2 -- "  Show one here: herdr-agent attach"
+    exit 1
+  fi
+  # A session stopped but saved gets its server, which runs herdr's resume. A session herdr doesn't
+  # list was removed (after 72 hours idle, say): nothing to start
+  state=$(session_state $session)
+  [[ $state == stopped ]] && { start_saved_server $session || exit 1 }
+  # a server answers before it has put its panes back: a saved session gets looked at until the deadline
+  [[ $state == missing ]] || deadline=$(( EPOCHSECONDS + wait ))
+  while :; do
+    found=(${(f)"$(claude_find_panes $id)"}) || rc=$?
+    (( rc == 2 )) && { warn "couldn't read herdr's panes; nothing attached"; exit 1 }
+    rc=0
+    (( $#found )) && break
+    # a pane with no conversation left on it is found by where the record saw it, exactly
+    line=$(claude_last_pane $id) && { found=($line); break }
+    (( EPOCHSECONDS < deadline )) || break
+    claude_waiting $id $wait
+    nap 10
+  done
+  case $#found in
+    (0)
+      claude_head $id
+      print -ru2 -- "  isn't running in herdr. See what runs: herdr-agent ps"
+      print -ru2 -- "  Show one here: herdr-agent attach"
+      exit 1 ;;
+    (1) ;;
+    (*)
+      claude_head $id
+      print -ru2 -- "  runs in $#found herdr panes. Show one: herdr-agent attach"
+      exit 1 ;;
+  esac
+  line=${found[1]}
+  if ! claude_tab_wins $id ${${(z)line}[1]} ${${(z)line}[3]}; then
+    claude_head $id
+    print -ru2 -- "  is in another tab. Show it here: herdr-agent attach"
+    exit 1
+  fi
+  attach ${=line} takeover
 }
 
 # show a running pane in this terminal, taking it over from any other screen;
@@ -1305,6 +2385,11 @@ case ${1:-status} in
     cmd_attach ${2:-} ${3:-}
     ;;
   (cmux-restart) cmd_cmux_restart ;;
+  (resume) shift; cmd_resume "$@" ;;
+  (accounts) shift; cmd_accounts "$@"; exit $? ;;
+  (hook-session) cmd_hook_session; exit 0 ;;
+  (claude-hook) install_claude_hook || exit 1 ;;
+  (claude-prep) cmd_claude_prep ;;
   (check)
     shift
     exec ${self:h:h}/share/herdr-agent/check "$@"

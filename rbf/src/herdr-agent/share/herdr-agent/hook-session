@@ -1,0 +1,10 @@
+#!/bin/zsh -f
+# Claude's SessionStart hook: the entry `install-rbf.sh` adds to ~/.claude/settings.json runs this
+# (only while it exists, so a rollback to a tree without it makes the entry do nothing).
+# The work is `herdr-agent hook-session`, which finds the launcher beside the tree this file is in:
+# ~/.local/share/herdr-agent/hook-session -> ~/.local/bin/herdr-agent, and the same shape in a checkout.
+# A hook never fails Claude's start, so this always exits 0
+launcher=${0:a:h:h:h}/bin/herdr-agent
+# a rollback that swaps only the launchers leaves this file beside one with no hook-session: stay silent there
+[[ -x $launcher ]] && grep -q '^cmd_hook_session()' $launcher 2>/dev/null && exec $launcher hook-session
+exit 0
