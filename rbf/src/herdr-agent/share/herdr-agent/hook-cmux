@@ -23,8 +23,9 @@ real=${HERDR_AGENT_CMUX_BIN:-${CMUX_BUNDLED_CLI_PATH:-}}
 route() {
   local note surface workspace pid agent var i
   local dir=${HERDR_AGENT_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr-agent}
-  [[ -n ${HERDR_SESSION:-} && -n ${HERDR_PANE_ID:-} ]] || return 0
-  note=$dir/panes/$HERDR_SESSION.$HERDR_PANE_ID
+  # herdr leaves HERDR_SESSION out of its default session
+  [[ -n ${HERDR_PANE_ID:-} ]] || return 0
+  note=$dir/panes/${HERDR_SESSION:-default}.$HERDR_PANE_ID
   [[ -f $note ]] || return 0
   IFS=$'\t' read -r surface workspace pid <$note
   # a note outlives its tab; without that process cmux has nothing to resolve
