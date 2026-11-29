@@ -8,6 +8,16 @@ Flavour releases use the version in `rbf/RBF_VERSION`; upstream's release histor
 
 ---
 
+# 🔵⋯ v0.16.3 (2026-11-29)
+## 🟠⋯ Fixed for End Users
+- 2026-11-29 - fix | After a restart, each Claude conversation comes back once, on the account you last started it on, and still notifies its cmux tab. A reboot no longer brings a conversation back twice, once inside herdr and once outside it, or moves it to the default account. A conversation that never had its account saved comes back as a shell with the command that resumes it (#hrdr-34)
+- 2026-11-29 - fix | After a reboot, each cmux tab that showed a Claude conversation shows it again by itself, including one where you just typed `claude`, so there's no more `herdr`, then `herdr-agent attach`, tab by tab. A tab waits up to 30 seconds for herdr to bring its conversation back, and when it can't show it, it says why in one line that fits a narrow tab (#hrdr-41)
+
+## 🟠⋯ Changed for End Users
+- 2026-11-29 - fix | The `--herdr-agent` install adds one guarded `SessionStart` entry to `~/.claude/settings.json`, backing the file up first, and run from a terminal it asks once which account each running Claude conversation is on. Without a terminal it prints `herdr-agent accounts` to run once. After `--rollback` the entry does nothing (#hrdr-34, #hrdr-41)
+
+---
+
 # 🔵⋯ v0.16.2 (2026-11-23)
 ## 🟠⋯ Fixed for End Users
 - 2026-11-23 - fix | The `herdr-agent attach` picker and `herdr-agent ps` keep their columns lined up in a tab of any width. Tab name, status and age come first, and a row never slides sideways while you type. Typing a feature ID, or just its number, keeps only the tabs whose name holds it, and typing a session name keeps that session's tabs, so `42` no longer matches an agent's age or folder (#hrdr-42)
