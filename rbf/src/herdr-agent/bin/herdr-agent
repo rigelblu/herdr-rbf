@@ -1093,6 +1093,8 @@ cmd_resume() {
   if claude_hook_settings $cmux; then
     settings=(--settings $REPLY)
     export CMUX_CLAUDE_HOOK_CMUX_BIN=$cmux
+    # Point the pane's bare `cmux` (cmux-rbf's dev shim reads this variable) at the CLI its hooks use; never the hook shim (README, "The one untried lever")
+    [[ $cmux == /* && -f $cmux && -x $cmux && ${cmux:A} != ${hook_shim:A} ]] && export CMUX_BUNDLED_CLI_PATH=$cmux
     route_hooks claude
     claude_pane_tab "$socket"
   else
