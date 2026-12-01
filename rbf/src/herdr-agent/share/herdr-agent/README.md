@@ -191,7 +191,9 @@ Claude on exactly that profile (`CLAUDE_CONFIG_DIR` set to the saved folder, or 
 unset one), with cmux's hook settings. In a pane it also claims the start for this launcher's `claude`
 link, in the `CMUX_AGENT_LAUNCH_*` variables cmux's own wrapper sets. cmux saves the claimed program
 and replays it after its next restart; with no claim it saves Claude's own, and its replay starts a
-second copy in the tab.
+second copy in the tab. When Claude's hooks attach, the verb also exports `CMUX_BUNDLED_CLI_PATH` as the
+cmux they use, so a bare `cmux` in the pane reaches that app as it does in a fresh tab. It names the real
+CLI, never the hook shim (see *The one untried lever*); with no hooks it exports nothing.
 
 A tab only reattaches: `herdr-agent attach --restore`, and cmux's replay of `claude --resume <id>`,
 find the conversation by its id (or, for a shell the verb left behind, by the record's last pane, on an
