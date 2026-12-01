@@ -153,6 +153,7 @@ jq -cn --argjson set "$set_cfg" --arg cfg "${CLAUDE_CONFIG_DIR-}" --arg id "$id"
          HERDR_AGENT_LAUNCH_KIND:$ENV.HERDR_AGENT_LAUNCH_KIND,
          HERDR_AGENT_LAUNCH_TARGET:$ENV.HERDR_AGENT_LAUNCH_TARGET,
          CMUX_AGENT_RESTORE_LAUNCH:$ENV.CMUX_AGENT_RESTORE_LAUNCH,CMUX_SURFACE_ID:$ENV.CMUX_SURFACE_ID,CMUX_SOCKET_PATH:$ENV.CMUX_SOCKET_PATH,
+         CMUX_BUNDLED_CLI_PATH:$ENV.CMUX_BUNDLED_CLI_PATH,HERDR_AGENT_CMUX_BIN:$ENV.HERDR_AGENT_CMUX_BIN,
          ANTHROPIC_API_KEY:$ENV.ANTHROPIC_API_KEY},
     claim:[$ENV.CMUX_AGENT_LAUNCH_KIND,$ENV.CMUX_AGENT_LAUNCH_EXECUTABLE,
            ($ENV.CMUX_AGENT_LAUNCH_ARGV_B64 // "" | @base64d | split("\u0000")[:-1]),
@@ -435,8 +436,12 @@ start_typed() { # start_typed <surface> [env=value...]
 
 case_restart() {
   local A B calls0 n
+  lane_export HERDR_AGENT_CMUX_FALLBACK "$T/no-such-cmux"
+  mkdir -p "$T/app"
+  command cp -f "$T/bin/cmux" "$T/app/cmux"
+  chmod 755 "$T/app/cmux"
   start_typed $TAB && A=$CID
-  start_typed $TAB2 CLAUDE_CONFIG_DIR="$T/profileB" && B=$CID
+  start_typed $TAB2 CLAUDE_CONFIG_DIR="$T/profileB" CMUX_BUNDLED_CLI_PATH="$T/app/cmux" && B=$CID
   [ -n "${A:-}" ] && [ -n "${B:-}" ] || return
   check "before the stop herdr holds herdr-agent's command for A and for B" \
     test "$(saved_resume "$A")" = "[\"herdr-agent\",\"resume\",\"claude\",\"$A\"]" -a "$(saved_resume "$B")" = "[\"herdr-agent\",\"resume\",\"claude\",\"$B\"]"
@@ -460,6 +465,9 @@ case_restart() {
     test "$(jq -c 'select(.[2] == "inject-settings")' "$T/cmux.jsonl" | wc -l | tr -d ' ')" = 2
   check "herdr still holds the command for both after the restart" \
     test -n "$(saved_resume "$A")" -a -n "$(saved_resume "$B")"
+  check "each resumed Claude carries CMUX_BUNDLED_CLI_PATH = its own HERDR_AGENT_CMUX_BIN: A $T/bin/cmux, B $T/app/cmux" \
+    test "$(tail -n +$((calls0 + 1)) "$T/calls.jsonl" | jq -c --arg a "$A" 'select(.argv | index($a)) | [.env.CMUX_BUNDLED_CLI_PATH, .env.HERDR_AGENT_CMUX_BIN]')" = "[\"$T/bin/cmux\",\"$T/bin/cmux\"]" -a \
+    "$(tail -n +$((calls0 + 1)) "$T/calls.jsonl" | jq -c --arg b "$B" 'select(.argv | index($b)) | [.env.CMUX_BUNDLED_CLI_PATH, .env.HERDR_AGENT_CMUX_BIN]')" = "[\"$T/app/cmux\",\"$T/app/cmux\"]"
 }
 
 
@@ -1260,6 +1268,8 @@ case_no_cmux_record() { # a record made with no cmux in its environment borrows 
   stopped "$C"
   check "C comes back with cmux's hook settings, through D's recorded cmux, as the app fallback names none" \
     test "$(tail -n +$((calls0 + 1)) "$T/calls.jsonl" | jq -c --arg c "$C" 'select(.argv | index($c)) | (.argv | index("--settings") != null)')" = true
+  check "C, borrowing D's cmux, carries CMUX_BUNDLED_CLI_PATH = its HERDR_AGENT_CMUX_BIN = $T/bin/cmux" \
+    test "$(tail -n +$((calls0 + 1)) "$T/calls.jsonl" | jq -c --arg c "$C" 'select(.argv | index($c)) | [.env.CMUX_BUNDLED_CLI_PATH, .env.HERDR_AGENT_CMUX_BIN]')" = "[\"$T/bin/cmux\",\"$T/bin/cmux\"]"
   # a donor whose socket is gone points the hooks at nothing: the app fallback (missing here) decides, so no settings
   command rm -f "$T/cmux.sock"
   calls0=$(wc -l < "$T/calls.jsonl")
@@ -1268,6 +1278,18 @@ case_no_cmux_record() { # a record made with no cmux in its environment borrows 
   stopped "$C"
   check "with the donor's socket dead, C starts without cmux's settings" \
     test "$(tail -n +$((calls0 + 1)) "$T/calls.jsonl" | jq -c --arg c "$C" 'select(.argv | index($c)) | (.argv | index("--settings") != null)')" = false
+  check "with the donor's socket dead, C carries no CMUX_BUNDLED_CLI_PATH" \
+    test "$(tail -n +$((calls0 + 1)) "$T/calls.jsonl" | jq -c --arg c "$C" 'select(.argv | index($c)) | .env.CMUX_BUNDLED_CLI_PATH')" = null
+  # a fallback cmux that runs but prints no settings: the hooks don't attach, so nothing is exported
+  printf '#!/bin/bash\nexit 0\n' > "$T/bin/cmux-mute"
+  chmod 755 "$T/bin/cmux-mute"
+  lane_export HERDR_AGENT_CMUX_FALLBACK "$T/bin/cmux-mute"
+  calls0=$(wc -l < "$T/calls.jsonl")
+  restart_server
+  poll 20 '[ "$(wc -l < "$T/calls.jsonl")" -ge $((calls0 + 2)) ]'
+  stopped "$C"
+  check "with a fallback cmux that runs but prints no settings, C starts without settings and carries no CMUX_BUNDLED_CLI_PATH" \
+    test "$(tail -n +$((calls0 + 1)) "$T/calls.jsonl" | jq -c --arg c "$C" 'select(.argv | index($c)) | [(.argv | index("--settings") != null), .env.CMUX_BUNDLED_CLI_PATH]')" = "[false,null]"
 }
 
 case_replay_no_tabs() { # with no tab notes at all a replay still finishes: the winner check must not read the terminal
