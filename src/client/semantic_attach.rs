@@ -142,8 +142,11 @@ fn prepare_inner_until(
     let mut request_sent = false;
     let mut response_bytes = Vec::new();
     let mut attached_revision = None;
-    let mut matching_snapshot = false;
-    let mut matching_surface = false;
+    // Revisions at or after the attached one. The server can merge away the attached
+    // revision itself (#6097 replaces an unsent state, the render lane drops an unsent
+    // surface), so startup completes on the first revision seen in both.
+    let mut snapshot_revisions = Vec::new();
+    let mut surface_revisions = Vec::new();
 
     loop {
         if let Some(deadline) = deadline {
@@ -190,16 +193,17 @@ fn prepare_inner_until(
                     )?;
                     request_sent = true;
                 }
-                if attached_revision == Some(snapshot.revision) {
-                    matching_snapshot = true;
+                if attached_revision.is_some_and(|attached| snapshot.revision >= attached) {
+                    snapshot_revisions.push(snapshot.revision);
                     prefetched.push(message);
                 } else if attached_revision.is_none() {
                     pending_projection.push(message);
                 }
             }
             ServerMessage::PaneSurface(surface) => {
-                if attached_revision == Some(surface.projection_revision) {
-                    matching_surface = true;
+                if attached_revision.is_some_and(|attached| surface.projection_revision >= attached)
+                {
+                    surface_revisions.push(surface.projection_revision);
                     prefetched.push(message);
                 } else if attached_revision.is_none() {
                     pending_projection.push(message);
@@ -238,21 +242,22 @@ fn prepare_inner_until(
                     for pending in pending_projection.drain(..) {
                         match &pending {
                             ServerMessage::EndpointControl { kind, data }
-                                if kind == crate::protocol::endpoint::ENDPOINT_SNAPSHOT_KIND
-                                    && serde_json::from_str::<protocol::ClientShellSnapshot>(
-                                        data,
-                                    )
-                                    .is_ok_and(|snapshot| {
-                                        snapshot.revision == projection_revision
-                                    }) =>
+                                if kind == crate::protocol::endpoint::ENDPOINT_SNAPSHOT_KIND =>
                             {
-                                matching_snapshot = true;
-                                prefetched.push(pending);
+                                let revision =
+                                    serde_json::from_str::<protocol::ClientShellSnapshot>(data)
+                                        .ok()
+                                        .map(|snapshot| snapshot.revision)
+                                        .filter(|revision| *revision >= projection_revision);
+                                if let Some(revision) = revision {
+                                    snapshot_revisions.push(revision);
+                                    prefetched.push(pending);
+                                }
                             }
                             ServerMessage::PaneSurface(surface)
-                                if surface.projection_revision == projection_revision =>
+                                if surface.projection_revision >= projection_revision =>
                             {
-                                matching_surface = true;
+                                surface_revisions.push(surface.projection_revision);
                                 prefetched.push(pending);
                             }
                             _ => {}
@@ -271,7 +276,11 @@ fn prepare_inner_until(
             }
             _ => prefetched.push(message),
         }
-        if attached_revision.is_some() && matching_snapshot && matching_surface {
+        if attached_revision.is_some()
+            && snapshot_revisions
+                .iter()
+                .any(|revision| surface_revisions.contains(revision))
+        {
             return Ok(prefetched);
         }
     }
@@ -587,6 +596,53 @@ mod tests {
         assert!(!messages.iter().any(|message| {
             matches!(message, ServerMessage::PaneSurface(surface)
                 if surface.projection_revision != 7)
+        }));
+    }
+
+    #[test]
+    fn startup_completes_when_the_server_merged_away_the_attached_revision() {
+        // Since #6097 the server replaces an unsent state with the next one, and the render
+        // lane drops unsent surfaces, so revision 7 may never arrive whole.
+        let (mut client, mut server, path) = local_stream_pair();
+        let fake_server = std::thread::spawn(move || {
+            protocol::write_message(&mut server, &snapshot(1)).expect("initial snapshot");
+            read_attach_request(&mut server);
+            let response = schema::SuccessResponse {
+                id: REQUEST_ID.into(),
+                result: schema::ResponseResult::TerminalAttached {
+                    pane_id: "pane".into(),
+                    projection_revision: 7,
+                },
+            };
+            for message in [
+                surface(8),
+                ServerMessage::ClientShellEndpointResponseChunk {
+                    boot_id: "boot".into(),
+                    request_id: REQUEST_ID.into(),
+                    final_chunk: true,
+                    data: serde_json::to_vec(&response).expect("serialize response"),
+                },
+                surface(7),
+                snapshot(8),
+            ] {
+                protocol::write_message(&mut server, &message).expect("startup message");
+            }
+        });
+
+        let messages = prepare_inner(&mut client, "term_1".into(), false, &mut None)
+            .expect("a coherent later projection should complete startup");
+        fake_server.join().expect("fake server");
+        let _ = std::fs::remove_file(path);
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            ServerMessage::EndpointControl { kind, data }
+                if kind == protocol::endpoint::ENDPOINT_SNAPSHOT_KIND
+                    && serde_json::from_str::<protocol::ClientShellSnapshot>(data)
+                        .is_ok_and(|snapshot| snapshot.revision == 8)
+        )));
+        assert!(messages.iter().any(|message| {
+            matches!(message, ServerMessage::PaneSurface(surface)
+                if surface.projection_revision == 8)
         }));
     }
 
