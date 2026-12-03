@@ -8,6 +8,15 @@ Flavour releases use the version in `rbf/RBF_VERSION`; upstream's release histor
 
 ---
 
+# 🔵⋯ v0.17.0 (2026-12-03)
+## 🟠⋯ Added for End Users
+- 2026-12-03 - feat | herdr-rbf now builds on upstream Herdr's master `e8d7d970` (2026-11-30), with every fork feature carried. Upstream's fixes since `ee5bfb50` reach the fork: an install's live handoff carries on through an interrupted read (#6107), an attached client that stops reading no longer has old screens queued up for it (#6097), and herdr's own chrome stays readable on light terminals (#6092). The install closes every attached tab, so reattach them afterwards with `herdr-agent attach` (#hrdr-47)
+
+## 🟠⋯ Fixed for End Users
+- 2026-12-03 - fix | An attached agent tab finishes attaching while the server is busy. Since upstream #6097 the server can skip a screen update it hadn't sent yet, and the tab could time out waiting for that exact update instead of taking the next one (#hrdr-16, #hrdr-47)
+
+---
+
 # 🔵⋯ v0.16.3 (2026-11-29)
 ## 🟠⋯ Fixed for End Users
 - 2026-11-29 - fix | After a restart, each Claude conversation comes back once, on the account you last started it on, and still notifies its cmux tab. A reboot no longer brings a conversation back twice, once inside herdr and once outside it, or moves it to the default account. A conversation that never had its account saved comes back as a shell with the command that resumes it (#hrdr-34)
