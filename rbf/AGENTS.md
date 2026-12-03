@@ -48,3 +48,9 @@ This project's own rules — add them here. Everything above is common to every 
 - Treat `rbf/RBF_VERSION` as the fork's release version — never bump upstream's own version manifest (`package.json`, `Cargo.toml`, …) for a fork release
 - Keep `rbf/RBF_VERSION`, the top version heading in `rbf/CHANGELOG.md`, the feature brief, the ship plan, and the released test-suite entries on one version
 - Scan `rbf/` for private names before any push — this repository is public, and a pushed name stays in its history. Nothing under `rbf/` may name a person's home folder, user name, machine, drive or checkout: `grep -rnF -e "$HOME" -e "$USER" ${EXTERNAL_DRIVE:+-e "$EXTERNAL_DRIVE"} rbf/` prints nothing, and neither does a grep for your machines' and checkouts' names. Tests take such paths from the environment (`$HOME`, `$EXTERNAL_DRIVE`, `RBF_TEST_ROOT`), never a literal
+
+## 🟠⋯ Install a fix for its human lane once its cold code review approves
+- When a fix's human check waits on my own setup — a real restart, a device — hand me `rbf/scripts/install-rbf.sh` from the feature's workspace as soon as its cold code review approves, not after the whole Review phase. A restart that comes first then proves the fix instead of nothing
+- Name the rollback beside it: the same command with `--rollback` (`--herdr-agent --rollback` for the launcher alone)
+- The rest of the Review phase still runs. If it changes code a human check covered, run that check again through `verify-changes-with-me`, which re-runs only what the change touched
+- Record the install and the installed file's hash in the Session Plan. `deliver-feat local` installs nothing, so the build stays unversioned until its release is cut
