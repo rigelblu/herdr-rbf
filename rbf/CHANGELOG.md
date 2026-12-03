@@ -8,6 +8,12 @@ Flavour releases use the version in `rbf/RBF_VERSION`; upstream's release histor
 
 ---
 
+# 🔵⋯ v0.17.1 (2026-12-03)
+## 🟠⋯ Fixed for End Users
+- 2026-12-03 - fix | After a restart, the Claude agents herdr brings back reach cmux RBF with every `cmux` command, as the ones you start fresh do, so the Agent Pane and cmux RBF's other commands work in them. Before, they reached the cmux app in `/Applications/cmux.app`, which has no Agent Pane, and an agent asked for the Agent Pane drew two plain splits instead (#hrdr-48)
+
+---
+
 # 🔵⋯ v0.17.0 (2026-12-03)
 ## 🟠⋯ Added for End Users
 - 2026-12-03 - feat | herdr-rbf now builds on upstream Herdr's master `e8d7d970` (2026-11-30), with every fork feature carried. Upstream's fixes since `ee5bfb50` reach the fork: an install's live handoff carries on through an interrupted read (#6107), an attached client that stops reading no longer has old screens queued up for it (#6097), and herdr's own chrome stays readable on light terminals (#6092). The install closes every attached tab, so reattach them afterwards with `herdr-agent attach` (#hrdr-47)
