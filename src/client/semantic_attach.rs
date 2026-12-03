@@ -661,7 +661,8 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let fake_server = std::thread::spawn(move || {
             protocol::write_message(&mut server, &snapshot(1)).expect("initial snapshot");
-            read_attach_request(&mut server);
+            // No read of the attach request: under load the 20 ms deadline can expire before
+            // the client sends it, and a blocked read would hang the join below.
             let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
         });
 
@@ -676,6 +677,7 @@ mod tests {
         .expect_err("silent semantic attach must time out");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         release_tx.send(()).expect("release fake server");
+        drop(client);
         fake_server.join().expect("fake server");
         let _ = std::fs::remove_file(path);
     }
@@ -686,7 +688,8 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let fake_server = std::thread::spawn(move || {
             protocol::write_message(&mut server, &snapshot(1)).expect("initial snapshot");
-            read_attach_request(&mut server);
+            // No read of the attach request: under load the 20 ms deadline can expire before
+            // the client sends it, and a blocked read would hang the join below.
             while release_rx.try_recv().is_err() {
                 if protocol::write_message(&mut server, &snapshot(2)).is_err() {
                     break;
@@ -706,6 +709,7 @@ mod tests {
         .expect_err("continuous stale traffic must not extend semantic startup");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         release_tx.send(()).expect("release fake server");
+        drop(client);
         fake_server.join().expect("fake server");
         let _ = std::fs::remove_file(path);
     }
