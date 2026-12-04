@@ -8,6 +8,12 @@ Flavour releases use the version in `rbf/RBF_VERSION`; upstream's release histor
 
 ---
 
+# 🔵⋯ v0.17.2 (2026-12-03)
+## 🟠⋯ Fixed for End Users
+- 2026-12-03 - fix | Every program in a herdr pane, not only the agents `herdr-agent` starts, reaches cmux RBF with every `cmux` command: a plain shell, pi, agy and a restored codex now get cmux RBF's own CLI, so the Agent Pane and cmux RBF's other commands work there. A herdr server carries the CLI of the cmux whose tab started it, until it restarts; servers already running get it at their next restart (#hrdr-49)
+
+---
+
 # 🔵⋯ v0.17.1 (2026-12-03)
 ## 🟠⋯ Fixed for End Users
 - 2026-12-03 - fix | After a restart, the Claude agents herdr brings back reach cmux RBF with every `cmux` command, as the ones you start fresh do, so the Agent Pane and cmux RBF's other commands work in them. Before, they reached the cmux app in `/Applications/cmux.app`, which has no Agent Pane, and an agent asked for the Agent Pane drew two plain splits instead (#hrdr-48)
