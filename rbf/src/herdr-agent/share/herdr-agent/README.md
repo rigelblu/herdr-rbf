@@ -195,6 +195,10 @@ second copy in the tab. When Claude's hooks attach, the verb also exports `CMUX_
 cmux they use, so a bare `cmux` in the pane reaches that app as it does in a fresh tab. It names the real
 CLI, never the hook shim (see *The one untried lever*); with no hooks it exports nothing.
 
+A server herdr-agent starts carries, in `CMUX_BUNDLED_CLI_PATH`, the CLI of the cmux whose terminal started it, so a bare
+`cmux` in any of its panes reaches that cmux. It is never the hook shim, absent when the server starts outside cmux, and
+fixed until the server restarts.
+
 A tab only reattaches: `herdr-agent attach --restore`, and cmux's replay of `claude --resume <id>`,
 find the conversation by its id (or, for a shell the verb left behind, by the record's last pane, on an
 exact session, pane and terminal id) and never start Claude. A herdr server can answer before it has put its

@@ -16,7 +16,7 @@
 #        install-interrupt full-install install-hook install-notes skipped-shell surface accounts-cmux seq default-session
 #        unreadable replay-stopped no-cmux-record wrapper-token notice-width replay-no-tabs accounts-prep hook-clear-unmarked saved-replay
 #        replay-late restore-late replay-slow-start parallel-restore hook-other-pane hook-note-fail bad-id
-#        no-claude two-profiles launch-files report-refused widths-static hook-old-launcher
+#        no-claude two-profiles launch-files report-refused widths-static hook-old-launcher server-cmux
 #
 # bash 3.2 (macOS /bin/bash): no associative arrays, no mapfile.
 set -uo pipefail
@@ -1292,6 +1292,57 @@ case_no_cmux_record() { # a record made with no cmux in its environment borrows 
     test "$(tail -n +$((calls0 + 1)) "$T/calls.jsonl" | jq -c --arg c "$C" 'select(.argv | index($c)) | [(.argv | index("--settings") != null), .env.CMUX_BUNDLED_CLI_PATH]')" = "[false,null]"
 }
 
+# the CMUX_BUNDLED_CLI_PATH a program in a shell pane of the lane's server sees
+pane_cli() { # pane_cli <pane>
+  command rm -f "$T/pane-cli"
+  hd pane run "$1" 'printf %s "${CMUX_BUNDLED_CLI_PATH:-unset}" > "$FAKE_BASE/pane-cli"' > /dev/null 2>&1
+  poll 15 '[ -s "$T/pane-cli" ]'
+  cat "$T/pane-cli" 2> /dev/null
+}
+# stop the server and start it again through a tab's restore, launched with CMUX_BUNDLED_CLI_PATH=<cli>, or none for "-"
+restart_from_tab() { # restart_from_tab <cli|->
+  local cli=$1 calls0
+  calls0=$(wc -l < "$T/calls.jsonl")
+  lane_stop_server
+  if [ "$cli" = - ]; then
+    TTY_TIMEOUT=40 tab $TAB env -u CMUX_BUNDLED_CLI_PATH "$CAND/bin/herdr-agent" attach --restore > "$T/restore.out" 2>&1
+  else
+    TTY_TIMEOUT=40 tab $TAB env CMUX_BUNDLED_CLI_PATH="$cli" "$CAND/bin/herdr-agent" attach --restore > "$T/restore.out" 2>&1
+  fi
+  poll 20 '[ "$(wc -l < "$T/calls.jsonl")" -gt "$calls0" ]'
+}
+
+case_server_cmux() { # a server herdr-agent starts carries its launching cmux terminal's CLI, so every pane's bare `cmux` reaches that cmux (49)
+  local A C pane calls0
+  start_typed $TAB && A=$CID || return
+  mkdir -p "$T/other (dogfood)" && printf '#!/bin/bash\nexit 0\n' > "$T/other (dogfood)/cmux"
+  chmod 755 "$T/other (dogfood)/cmux"
+  ln -s "$CAND/share/herdr-agent/hook-cmux" "$T/shim-link"
+  restart_from_tab "$T/other (dogfood)/cmux"
+  stopped "$A"
+  pane=$(shell_pane)
+  check "a server herdr-agent starts carries CMUX_BUNDLED_CLI_PATH = the launching terminal's" \
+    test "$(pane_cli "$pane")" = "$T/other (dogfood)/cmux"
+  check "a restored Claude in a server started from a tab with CMUX_BUNDLED_CLI_PATH=$T/other (dogfood)/cmux carries its record's $T/bin/cmux" \
+    test "$(calls_for "$A" | tail -1 | jq -r '.env.CMUX_BUNDLED_CLI_PATH')" = "$T/bin/cmux"
+  calls0=$(wc -l < "$T/calls.jsonl")
+  hd pane run "$pane" claude > /dev/null 2>&1
+  poll 15 '[ "$(wc -l < "$T/calls.jsonl")" -gt "$calls0" ]'
+  C=$(last_call | jq -r .id)
+  poll 15 '[ -n "$(saved_resume "$C")" ]'
+  poll 5 '[ -f "$(record_file "$C")" ]'
+  check "a Claude typed in a pane of that server, with no CMUX_SOCKET_PATH, saves no cmux_cli" \
+    test -f "$(record_file "$C")" +++ test "$(jq -r '.cmux_cli // "none"' "$(record_file "$C")")" = none
+  restart_from_tab "$T/shim-link"
+  stopped "$A"
+  check "a launch whose CMUX_BUNDLED_CLI_PATH is the hook shim gives the server none" \
+    test "$(pane_cli "$(shell_pane)")" = unset
+  restart_from_tab -
+  stopped "$A"
+  check "a launch with no CMUX_BUNDLED_CLI_PATH starts a server without one, though a live record and HERDR_AGENT_CMUX_FALLBACK exist" \
+    test -S "$T/cmux.sock" +++ test -x "$T/bin/cmux" +++ test "$(pane_cli "$(shell_pane)")" = unset
+}
+
 case_replay_no_tabs() { # with no tab notes at all a replay still finishes: the winner check must not read the terminal
   local A rc
   start_typed $TAB && A=$CID || return
@@ -1834,6 +1885,7 @@ case $CASE in
   two-profiles) run_case case_two_profiles ;;
   launch-files) run_case case_launch_files ;;
   report-refused) run_case case_report_refused ;;
+  server-cmux) run_case case_server_cmux ;;
   *) say "unknown case: $CASE" >&2; exit 64 ;;
 esac
 
