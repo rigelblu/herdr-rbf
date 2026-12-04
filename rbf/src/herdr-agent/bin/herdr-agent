@@ -405,12 +405,14 @@ server_running() { h $1 workspace list >/dev/null 2>&1 }
 
 # A clean server: every pane's shell rebuilds its environment from the dotfiles
 start_server() {
-  local session=$1 report=$2 dir=$herdr_config/sessions/$1 var tries=100
+  local session=$1 report=$2 dir=$herdr_config/sessions/$1 var tries=100 cli=${CMUX_BUNDLED_CLI_PATH:-}
   local -a envs=(PATH=/usr/bin:/bin:/usr/sbin:/sbin)
   for var in HOME USER LOGNAME SHELL TMPDIR SSH_AUTH_SOCK LANG LC_ALL LC_CTYPE \
       __CF_USER_TEXT_ENCODING XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_CACHE_HOME; do
     [[ -n ${(P)var:-} ]] && envs+=("$var=${(P)var}")
   done
+  # The cmux whose terminal started this server, so a bare `cmux` in any pane reaches it
+  [[ $cli == /* && -f $cli && -x $cli && ${cli:A} != ${hook_shim:A} ]] && envs+=("CMUX_BUNDLED_CLI_PATH=$cli")
   if [[ $OSTYPE == darwin* ]]; then
     local cap_out
     local -i cap_status=0
@@ -682,9 +684,11 @@ account_update() {
 }
 
 # The cmux a record remembers, from the environment writing it: its program and the socket its hooks reach it
-# by. A restored pane has neither, and cmux's own default socket can belong to another app build. A write
-# with no cmux in its environment keeps what the record already holds
+# by. Only a program seen with a socket is remembered: a server's value (start_server) comes with none, and
+# cmux's own default socket can belong to another app build. A write with no cmux in its environment keeps
+# what the record already holds
 cmux_env_bin() {
+  [[ -n $(cmux_env_socket) ]] || return 0
   local b=${HERDR_AGENT_CMUX_BIN:-${CMUX_BUNDLED_CLI_PATH:-}}
   [[ $b == /* && $b != *[[:cntrl:]]* && -x $b ]] && print -r -- $b
   return 0
