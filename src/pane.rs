@@ -29,6 +29,7 @@ mod background_agent;
 mod cursor;
 mod input;
 mod kitty_keyboard;
+mod launch_block;
 mod osc;
 mod state;
 mod terminal;
@@ -1071,6 +1072,7 @@ fn spawn_basic_detection_task(
             let mut agent_changed = false;
             let mut agent = agent_presence.current_agent();
             let authority = detection_authority.load(Ordering::Acquire);
+            launch_block::pass_on_launch_block(&terminal, pid, now, &state_events, pane_id).await;
             report_self_reported_agent_shell_return(
                 &self_reported_agent_active,
                 pid,
@@ -3051,6 +3053,8 @@ impl PaneRuntime {
                     let pid = child_pid.load(Ordering::Acquire);
                     let mut agent = agent_presence.current_agent();
                     let authority = detection_authority_for_task.load(Ordering::Acquire);
+                    launch_block::pass_on_launch_block(&terminal, pid, now, &state_events, pane_id)
+                        .await;
                     report_self_reported_agent_shell_return(
                         &self_reported_agent_active_for_task,
                         pid,

@@ -37,6 +37,7 @@ use super::{
         legacy_shell_key, legacy_super_chord,
     },
     kitty_keyboard::KittyKeyboardTracker,
+    launch_block::LaunchBlock,
     osc::{
         current_transient_default_color_owner, parse_reported_cwd,
         restore_host_terminal_theme_if_needed, write_host_terminal_theme_selective,
@@ -185,6 +186,7 @@ pub(crate) struct ProcessBytesResult {
     pub reported_cwd: Option<std::path::PathBuf>,
     pub terminal_responses: Vec<Bytes>,
     pub program_status_reports: Vec<Option<ProgramStatus>>,
+    pub program_asked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -241,6 +243,7 @@ pub(crate) type ProgramStatusReport = (Instant, Option<ProgramStatus>);
 struct ProgramStatusInbox {
     reports: VecDeque<ProgramStatusReport>,
     latest: Option<ProgramStatusReport>,
+    launch_block: LaunchBlock,
 }
 
 pub(crate) struct PaneTerminal {
@@ -269,6 +272,11 @@ impl PaneTerminal {
         let was_empty = inbox.reports.is_empty();
         for status in reports {
             let report = (Instant::now(), status);
+            let previous = inbox.latest;
+            if inbox.launch_block.holds(report, previous) {
+                inbox.latest = Some(report);
+                continue;
+            }
             let repeated = inbox.latest.is_some_and(|(_, previous)| previous == status);
             inbox.latest = Some(report);
             if repeated {
@@ -283,6 +291,7 @@ impl PaneTerminal {
             }
             inbox.reports.push_back(report);
         }
+        inbox.launch_block.read_queued();
         let needs_wake = was_empty && !inbox.reports.is_empty();
         drop(inbox);
         if needs_wake {
@@ -313,7 +322,20 @@ impl PaneTerminal {
         }
         // Let the next program report the same state as the one that just exited.
         inbox.latest = None;
+        inbox.launch_block.shell_returned();
         true
+    }
+
+    pub(super) fn with_launch_block<T>(
+        &self,
+        f: impl FnOnce(&mut LaunchBlock, &mut Option<ProgramStatusReport>) -> T,
+    ) -> T {
+        let mut inbox = self
+            .program_status
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let inbox = &mut *inbox;
+        f(&mut inbox.launch_block, &mut inbox.latest)
     }
 
     pub fn process_pty_bytes(
@@ -323,8 +345,14 @@ impl PaneTerminal {
         bytes: &[u8],
         response_writer: &mpsc::Sender<Bytes>,
     ) -> ProcessBytesResult {
-        self.ghostty
-            .process_pty_bytes(pane_id, shell_pid, bytes, response_writer)
+        let result = self
+            .ghostty
+            .process_pty_bytes(pane_id, shell_pid, bytes, response_writer);
+        if result.program_asked {
+            let read_has_reports = !result.program_status_reports.is_empty();
+            self.with_launch_block(|block, latest| block.program_asked(read_has_reports, latest));
+        }
+        result
     }
 
     pub fn resize(
@@ -1456,6 +1484,7 @@ impl GhosttyPaneTerminal {
                 reported_cwd: None,
                 terminal_responses: Vec::new(),
                 program_status_reports: Vec::new(),
+                program_asked: false,
             };
         };
 
@@ -1493,6 +1522,8 @@ impl GhosttyPaneTerminal {
         let c1_xtgettcap_responses = core.c1_xtgettcap_tracker.drain_pending();
         core.decscusr_tracker.observe(bytes);
         let in_progress_default_color_event = core.default_color_event_tracker.in_progress_event();
+        let status_queries = core.agent_osc_state.take_status_queries();
+        let program_asked = !status_queries.is_empty();
         let ordered_events = core
             .default_color_event_tracker
             .drain_pending()
@@ -1504,8 +1535,7 @@ impl GhosttyPaneTerminal {
                     .map(OrderedTerminalEvent::C1),
             )
             .chain(
-                core.agent_osc_state
-                    .take_status_queries()
+                status_queries
                     .into_iter()
                     .map(OrderedTerminalEvent::ProgramStatus),
             )
@@ -1590,6 +1620,7 @@ impl GhosttyPaneTerminal {
             reported_cwd,
             terminal_responses,
             program_status_reports,
+            program_asked,
         }
     }
 
@@ -7399,21 +7430,21 @@ mod tests {
             state: crate::detect::AgentState::Working,
             agent: None,
         });
-        let blocked = Some(ProgramStatus {
-            state: crate::detect::AgentState::Blocked,
+        let idle = Some(ProgramStatus {
+            state: crate::detect::AgentState::Idle,
             agent: None,
         });
-        pane.queue_program_status_reports(vec![working, working, blocked, blocked]);
+        pane.queue_program_status_reports(vec![working, working, idle, idle]);
         pane.program_status_ready.notified().await;
         let statuses: Vec<_> = pane
             .take_program_status_reports()
             .into_iter()
             .map(|(_, status)| status)
             .collect();
-        assert_eq!(statuses, vec![working, blocked]);
+        assert_eq!(statuses, vec![working, idle]);
 
         let shell_return = Instant::now() - std::time::Duration::from_millis(1);
-        pane.queue_program_status_reports(vec![blocked]);
+        pane.queue_program_status_reports(vec![idle]);
         tokio::select! {
             biased;
             _ = pane.program_status_ready.notified() => panic!("duplicate report woke detection"),
@@ -7422,11 +7453,11 @@ mod tests {
         assert!(pane.take_program_status_reports().is_empty());
         assert!(!pane.accept_reported_shell_return(shell_return));
         assert!(pane.accept_reported_shell_return(Instant::now()));
-        pane.queue_program_status_reports(vec![blocked]);
+        pane.queue_program_status_reports(vec![idle]);
         pane.program_status_ready.notified().await;
         assert_eq!(
             pane.take_program_status_reports().pop_front().unwrap().1,
-            blocked
+            idle
         );
     }
 
