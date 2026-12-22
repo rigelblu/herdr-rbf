@@ -1336,7 +1336,8 @@ impl AppState {
                 observed_at,
             } => self
                 .update_terminal_state(pane_id, |terminal| {
-                    (!terminal.program_status_active()).then(|| {
+                    // A killed agent never clears its status; only its exit ends it.
+                    (process_exited || !terminal.program_status_active()).then(|| {
                         terminal.set_detected_state_with_screen_signals_at(
                             agent,
                             state,

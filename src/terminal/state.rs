@@ -13,6 +13,8 @@ use crate::terminal::TerminalId;
 #[path = "metadata.rs"]
 mod metadata;
 pub use metadata::{AgentMetadata, AgentMetadataReport, EffectivePresentation};
+#[path = "running_agent.rs"]
+mod running_agent;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HookAuthority {
@@ -137,6 +139,8 @@ pub struct TerminalState {
     program_status: Option<ProgramStatus>,
     program_status_fallback_agent_label: Option<String>,
     program_status_observed_at: Option<Instant>,
+    /// The status came over a handoff and names a known agent, which may be suspended.
+    restored_status_awaits_report: bool,
     pub agent_metadata: HashMap<String, AgentMetadata>,
     pub metadata_tokens: crate::metadata_tokens::MetadataTokens,
     pub persisted_agent_session: Option<crate::agent_resume::PersistedAgentSession>,
@@ -180,6 +184,7 @@ impl TerminalState {
             program_status: None,
             program_status_fallback_agent_label: None,
             program_status_observed_at: None,
+            restored_status_awaits_report: false,
             agent_metadata: HashMap::new(),
             metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
             persisted_agent_session: None,
@@ -306,6 +311,7 @@ impl TerminalState {
             Instant::now(),
         );
         self.program_status_fallback_agent_label = status.fallback_agent_label;
+        self.restored_status_awaits_report = self.running_agent().is_some();
     }
 
     pub(crate) fn finish_agent_process_acquisition(&mut self) -> bool {
@@ -421,6 +427,7 @@ impl TerminalState {
         {
             return None;
         }
+        self.restored_status_awaits_report = false;
         if self.program_status == status {
             self.program_status_observed_at = Some(observed_at);
             return None;
@@ -462,6 +469,7 @@ impl TerminalState {
 
     fn reset_program_status_at(&mut self, observed_at: Instant) {
         self.program_status = None;
+        self.restored_status_awaits_report = false;
         self.program_status_fallback_agent_label = None;
         self.program_status_observed_at = Some(observed_at);
     }
@@ -512,10 +520,45 @@ impl TerminalState {
         process_exited: bool,
         now: Instant,
     ) -> TerminalStateMutation {
+        // An agent can end beside another that reports, a suspended one for instance. The
+        // report's age doesn't matter then.
+        if let Some(exited) = agent.filter(|agent| {
+            process_exited
+                && self.program_status_active()
+                && self
+                    .running_agent()
+                    .is_some_and(|reporter| reporter != *agent)
+        }) {
+            return self.forget_exited_agent(exited, now);
+        }
         if self.program_status_active()
             && (!process_exited || self.program_status_observed_at.is_some_and(|at| at > now))
         {
-            return TerminalStateMutation::default();
+            // A hook agent such as Pi can report its conversation before it is detected. Only
+            // then: releasing also forgets report sequence numbers, which would let an older
+            // report back in.
+            let conversation_waiting =
+                self.suppressed_full_lifecycle_hook_reports
+                    .values()
+                    .any(|suppressed| {
+                        suppressed.reason == FullLifecycleHookSuppressionReason::ProcessExit
+                            && suppressed.replacement_session_ref.is_some()
+                            && crate::detect::parse_agent_label(&suppressed.agent_label) == agent
+                    });
+            if process_exited
+                || agent != self.running_agent()
+                || !conversation_waiting
+                || self.detected_state_observed_before_release_suppression(agent, now)
+            {
+                return TerminalStateMutation::default();
+            }
+            let previous_session = self.current_session_identity_for_persistence();
+            self.clear_full_lifecycle_hook_suppression_for_detected_agent(None, agent);
+            return TerminalStateMutation {
+                session_ref_changed: previous_session
+                    != self.current_session_identity_for_persistence(),
+                ..Default::default()
+            };
         }
         let previous_agent_label = self.effective_agent_label().map(str::to_string);
         let previous_known_agent = self.effective_known_agent();
@@ -1104,7 +1147,7 @@ impl TerminalState {
 
         let known_agent = crate::detect::parse_agent_label(agent_label);
         let process_present = known_agent.is_some()
-            && self.detected_agent == known_agent
+            && self.running_agent() == known_agent
             && self.recent_agent_process_exit.is_none();
         let anchored_session_ref = self
             .hook_authority
@@ -1624,7 +1667,7 @@ impl TerminalState {
         let session_ref = session_ref?;
         let known_agent = crate::detect::parse_agent_label(&agent_label);
         let process_present = known_agent.is_some()
-            && self.detected_agent == known_agent
+            && self.running_agent() == known_agent
             && self.recent_agent_process_exit.is_none();
         let full_lifecycle_source =
             crate::detect::full_lifecycle_hook_authority(&source, &agent_label);
@@ -1851,7 +1894,7 @@ impl TerminalState {
     }
 
     fn known_agent_label_conflicts_with_detected_agent(&self, agent_label: &str) -> bool {
-        let Some(detected_agent) = self.detected_agent else {
+        let Some(detected_agent) = self.running_agent() else {
             return false;
         };
         crate::detect::parse_agent_label(agent_label)
@@ -1887,7 +1930,7 @@ impl TerminalState {
         agent_label: &str,
         session_ref: &crate::agent_resume::AgentSessionRef,
     ) -> bool {
-        let Some(detected_agent) = self.detected_agent else {
+        let Some(detected_agent) = self.running_agent() else {
             return false;
         };
         crate::detect::parse_agent_label(agent_label) == Some(detected_agent)
@@ -1989,7 +2032,7 @@ impl TerminalState {
             .is_some_and(|session| session.source != source || session.agent != agent_label);
         let process_owns_agent =
             crate::detect::parse_agent_label(agent_label).is_some_and(|agent| {
-                self.detected_agent == Some(agent) && self.recent_agent_process_exit.is_none()
+                self.running_agent() == Some(agent) && self.recent_agent_process_exit.is_none()
             });
 
         let now = Instant::now();
@@ -2035,7 +2078,8 @@ impl TerminalState {
 
     /// Look for an idle shell while a program or custom hook reports status.
     pub fn self_reported_agent_active(&self) -> bool {
-        self.program_status_active() || self.custom_hook_agent_active()
+        (self.program_status_active() && !self.restored_status_awaits_report)
+            || self.custom_hook_agent_active()
     }
 
     fn custom_hook_agent_active(&self) -> bool {
@@ -2051,6 +2095,9 @@ impl TerminalState {
         observed_at: Instant,
     ) -> Option<TerminalStateMutation> {
         if !self.custom_hook_agent_active() || !self.hook_authority_not_newer_than(observed_at) {
+            if self.restored_status_awaits_report {
+                return None;
+            }
             return self.clear_program_status_on_exit(observed_at);
         }
         let now = Instant::now();
@@ -2059,9 +2106,10 @@ impl TerminalState {
         let previous_state = self.state;
         let previous_presentation = self.effective_presentation_for_state_at(previous_state, now);
         let previous_session = self.current_session_identity_for_persistence();
-        if self
-            .program_status_observed_at
-            .is_none_or(|at| at <= observed_at)
+        if !self.restored_status_awaits_report
+            && self
+                .program_status_observed_at
+                .is_none_or(|at| at <= observed_at)
         {
             self.reset_program_status_at(observed_at);
         }
@@ -2100,8 +2148,8 @@ impl TerminalState {
             Some(authority) => authority.source == source && authority.agent_label == agent_label,
             None => {
                 self.recent_agent_process_exit.is_none()
-                    && self.detected_agent.is_some()
-                    && crate::detect::parse_agent_label(agent_label) == self.detected_agent
+                    && self.running_agent().is_some()
+                    && crate::detect::parse_agent_label(agent_label) == self.running_agent()
             }
         }
     }
@@ -2166,7 +2214,7 @@ impl TerminalState {
             authority.source != resume.source || authority.agent_label != resume.agent
         });
         let other_process = self
-            .detected_agent
+            .running_agent()
             .is_some_and(|agent| crate::detect::agent_label(agent) != resume.agent);
         if other_authority || other_process {
             self.set_reported_resume(None);
@@ -2740,6 +2788,58 @@ mod tests {
 
         imported.set_detected_state(Some(Agent::Codex), AgentState::Working);
         assert_eq!(imported.effective_known_agent(), Some(Agent::Codex));
+    }
+
+    #[cfg(unix)]
+    fn restored_terminal(agent: Option<&str>) -> TerminalState {
+        let mut terminal = test_terminal();
+        terminal.restore_handoff_program_status(crate::handoff_runtime::HandoffProgramStatus {
+            state: AgentState::Working,
+            agent: agent.map(str::to_owned),
+            fallback_agent_label: None,
+        });
+        terminal
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_return_leaves_a_restored_known_agents_status() {
+        let mut terminal = restored_terminal(Some("claude"));
+        assert!(!terminal.self_reported_agent_active());
+
+        assert!(terminal.clear_self_reported_agent(Instant::now()).is_none());
+        assert_eq!(terminal.effective_known_agent(), Some(Agent::Claude));
+        assert_eq!(terminal.state, AgentState::Working);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_return_ends_a_restored_unknown_programs_status() {
+        let mut terminal = restored_terminal(None);
+        assert!(terminal.self_reported_agent_active());
+
+        let release = terminal.clear_self_reported_agent(Instant::now()).unwrap();
+        assert!(release.agent_released);
+        assert!(!terminal.program_status_active());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_return_ends_a_restored_status_once_it_is_reported_again() {
+        for state in [AgentState::Working, AgentState::Idle] {
+            let mut terminal = restored_terminal(Some("claude"));
+            terminal.set_program_status_at(
+                Some(ProgramStatus {
+                    state,
+                    agent: Some(Agent::Claude),
+                }),
+                Instant::now(),
+            );
+            assert!(terminal.self_reported_agent_active(), "{state:?}");
+
+            let release = terminal.clear_self_reported_agent(Instant::now()).unwrap();
+            assert!(release.agent_released, "{state:?}");
+        }
     }
 
     #[test]

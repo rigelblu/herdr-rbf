@@ -646,6 +646,10 @@ impl TerminalRuntime {
         self.0.test_contend_during_dirty_collection(bytes)
     }
 
+    pub(crate) fn test_from_pane_runtime(runtime: crate::pane::PaneRuntime) -> Self {
+        Self(runtime)
+    }
+
     pub(crate) fn test_with_channel(cols: u16, rows: u16) -> (Self, mpsc::Receiver<Bytes>) {
         let (runtime, rx) = crate::pane::PaneRuntime::test_with_channel(cols, rows);
         (Self(runtime), rx)

@@ -31,6 +31,8 @@ mod input;
 mod kitty_keyboard;
 mod launch_block;
 mod osc;
+#[cfg(all(test, unix))]
+mod reporting_agent_tests;
 mod state;
 mod terminal;
 mod xtgettcap;
@@ -387,17 +389,20 @@ async fn apply_agent_detection_publish_update(
 const AGENT_MISS_CONFIRMATION_ATTEMPTS: u8 = 6;
 const SELF_REPORTED_AGENT_SHELL_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Herdr cannot identify a self-reported agent's process, so the pane's shell
+/// When Herdr can't identify a self-reported agent's process, the pane's shell
 /// returning to an idle prompt is the only sign that the agent exited.
 async fn report_self_reported_agent_shell_return(
     active: &AtomicBool,
+    agent_tracked: bool,
     pid: u32,
     now: std::time::Instant,
     last_check: &mut Option<std::time::Instant>,
     state_events: &mpsc::Sender<AppEvent>,
     pane_id: PaneId,
 ) {
-    if pid == 0 || !active.load(Ordering::Acquire) {
+    // A tracked agent's exit comes from its process, which may be suspended
+    // behind an idle shell.
+    if pid == 0 || agent_tracked || !active.load(Ordering::Acquire) {
         *last_check = None;
         return;
     }
@@ -405,10 +410,10 @@ async fn report_self_reported_agent_shell_return(
         return;
     }
     *last_check = Some(now);
-    if tokio::task::spawn_blocking(move || crate::detect::pane_shell_is_idle(pid))
+    let shell_idle = tokio::task::spawn_blocking(move || crate::detect::pane_shell_is_idle(pid))
         .await
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    if shell_idle {
         let _ = state_events
             .send(AppEvent::ReportedAgentShellReturned {
                 pane_id,
@@ -979,6 +984,8 @@ fn spawn_basic_detection_task(
     content_seq: Arc<AtomicU64>,
     detection_content_seq: Arc<AtomicU64>,
     detection_authority: Arc<AtomicU8>,
+    left_program_authority: Arc<AtomicBool>,
+    program_left_for_process: Arc<AtomicBool>,
     self_reported_agent_active: Arc<AtomicBool>,
     state_events: mpsc::Sender<AppEvent>,
 ) -> (
@@ -1013,6 +1020,7 @@ fn spawn_basic_detection_task(
         let mut last_codex_prompt_ready = false;
         let mut last_self_reported_shell_check = None;
         let mut agent_job = AgentJobTracker::default();
+        let mut was_program_reporting = false;
 
         loop {
             let sleep_duration = if pending_idle.active() {
@@ -1058,8 +1066,28 @@ fn spawn_basic_detection_task(
                 agent_startup_grace_until = None;
                 pending_idle.clear();
                 agent_job = AgentJobTracker::default();
+                left_program_authority.store(false, Ordering::Release);
+                was_program_reporting = false;
             }
 
+            let pid = child_pid.load(Ordering::Acquire);
+            let mut agent_changed = false;
+            let mut agent = agent_presence.current_agent();
+            let checked_at = std::time::Instant::now();
+            launch_block::pass_on_launch_block(&terminal, pid, checked_at, &state_events, pane_id)
+                .await;
+            report_self_reported_agent_shell_return(
+                &self_reported_agent_active,
+                agent.is_some(),
+                pid,
+                checked_at,
+                &mut last_self_reported_shell_check,
+                &state_events,
+                pane_id,
+            )
+            .await;
+            // A report can arrive during the awaits above, and an exit dated before it is
+            // dropped.
             let now = std::time::Instant::now();
             let suppressed_agent = active_pending_release(&pending_release_for_task, now);
             if suppressed_agent.is_none() && release_was_active {
@@ -1068,29 +1096,24 @@ fn spawn_basic_detection_task(
                 last_content_change_at = None;
             }
             release_was_active = suppressed_agent.is_some();
-            let pid = child_pid.load(Ordering::Acquire);
-            let mut agent_changed = false;
-            let mut agent = agent_presence.current_agent();
             let authority = detection_authority.load(Ordering::Acquire);
-            launch_block::pass_on_launch_block(&terminal, pid, now, &state_events, pane_id).await;
-            report_self_reported_agent_shell_return(
-                &self_reported_agent_active,
-                pid,
-                now,
-                &mut last_self_reported_shell_check,
-                &state_events,
-                pane_id,
-            )
-            .await;
-            if authority == DetectionAuthority::Program as u8 {
-                continue;
+            let program_reporting = authority == DetectionAuthority::Program as u8;
+            let left_program =
+                !program_reporting && left_program_authority.swap(false, Ordering::AcqRel);
+            // The agent may have started with no acquisition window open, or outlasted one.
+            if program_reporting && !was_program_reporting && agent.is_none() {
+                acquisition_started_at = Some(now);
             }
-            let lifecycle_authority_active = authority == DetectionAuthority::Hook as u8;
+            was_program_reporting = program_reporting;
+            let lifecycle_authority_active = authority != DetectionAuthority::Process as u8;
             let foreground_pgid = (pid > 0)
                 .then(|| crate::detect::foreground_process_group_id(pid))
                 .flatten();
             let process_group_changed =
                 foreground_group_changed(foreground_pgid, last_foreground_pgid);
+            // A program can report before its agent is identified, which takes more probes.
+            let probes_may_pause =
+                lifecycle_authority_active && (agent.is_some() || !program_reporting);
             let should_check_process = pid > 0 && {
                 let process_probe_input = ProcessProbeInput {
                     current_agent: agent,
@@ -1105,7 +1128,7 @@ fn spawn_basic_detection_task(
                     elapsed_since_process_check: now.duration_since(last_process_check),
                 };
                 should_check_foreground_process(
-                    lifecycle_authority_active,
+                    probes_may_pause,
                     agent_job.in_background(),
                     process_probe_input,
                 )
@@ -1185,6 +1208,28 @@ fn spawn_basic_detection_task(
                             agent_startup_grace_until = None;
                         }
                     }
+                }
+            }
+
+            // With no agent tracked, a reset has no exit to lose.
+            if agent_presence.current_agent().is_none() {
+                program_left_for_process.store(false, Ordering::Release);
+            }
+
+            // `TerminalState::set_program_status_at` dropped the agent when the report began.
+            if left_program && !agent_changed && !pending_foreground_shell_clear {
+                if let Some(agent) = agent {
+                    pending_idle.clear();
+                    last_codex_prompt_ready = false;
+                    last_screen_scan_detection_content_seq = None;
+                    agent_startup_grace_until = Some(now + AGENT_STARTUP_GRACE_WINDOW);
+                    state = AgentState::Unknown;
+                    last_visible_idle = false;
+                    last_visible_blocker = false;
+                    last_visible_working = false;
+                    last_visible_signal_refresh = None;
+                    publish_agent_process_detected_event(state_events.clone(), pane_id, agent, now)
+                        .await;
                 }
             }
 
@@ -1573,6 +1618,8 @@ pub struct PaneRuntime {
     content_write_lock: Arc<Mutex<()>>,
     detection_content_seq: Arc<AtomicU64>,
     detection_authority: Arc<AtomicU8>,
+    left_program_authority: Arc<AtomicBool>,
+    program_left_for_process: Arc<AtomicBool>,
     self_reported_agent_active: Arc<AtomicBool>,
     detect_reset_notify: Arc<Notify>,
     pending_release: Arc<Mutex<Option<PendingAgentRelease>>>,
@@ -2721,6 +2768,8 @@ impl PaneRuntime {
             DetectionAuthority::Process
         };
         let detection_authority = Arc::new(AtomicU8::new(authority as u8));
+        let left_program_authority = Arc::new(AtomicBool::new(false));
+        let program_left_for_process = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(program_status.is_some()));
         let (detect_handle, detect_reset_notify, pending_release) = spawn_basic_detection_task(
             pane_id,
@@ -2729,6 +2778,8 @@ impl PaneRuntime {
             content_seq.clone(),
             detection_content_seq.clone(),
             detection_authority.clone(),
+            left_program_authority.clone(),
+            program_left_for_process.clone(),
             self_reported_agent_active.clone(),
             events,
         );
@@ -2748,6 +2799,8 @@ impl PaneRuntime {
             content_write_lock,
             detection_content_seq,
             detection_authority,
+            left_program_authority,
+            program_left_for_process,
             self_reported_agent_active,
             detect_reset_notify,
             pending_release,
@@ -2808,6 +2861,8 @@ impl PaneRuntime {
         let content_seq = Arc::new(AtomicU64::new(0));
         let detection_content_seq = Arc::new(AtomicU64::new(0));
         let detection_authority = Arc::new(AtomicU8::new(DetectionAuthority::Process as u8));
+        let left_program_authority = Arc::new(AtomicBool::new(false));
+        let program_left_for_process = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
         let (reader_exit_tx, reader_exit_rx) = tokio::sync::oneshot::channel::<()>();
         {
@@ -2951,6 +3006,8 @@ impl PaneRuntime {
             let text_content_seq = content_seq.clone();
             let detection_content_seq = detection_content_seq.clone();
             let detection_authority_for_task = detection_authority.clone();
+            let left_program_authority_for_task = left_program_authority.clone();
+            let program_left_for_process_for_task = program_left_for_process.clone();
             let self_reported_agent_active_for_task = self_reported_agent_active.clone();
             let render_notify = render_notify.clone();
             let render_dirty = render_dirty.clone();
@@ -2985,6 +3042,7 @@ impl PaneRuntime {
                 let mut last_codex_prompt_ready = false;
                 let mut last_self_reported_shell_check = None;
                 let mut agent_job = AgentJobTracker::default();
+                let mut was_program_reporting = false;
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -3040,25 +3098,26 @@ impl PaneRuntime {
                         agent_startup_grace_until = None;
                         pending_idle.clear();
                         agent_job = AgentJobTracker::default();
+                        left_program_authority_for_task.store(false, Ordering::Release);
+                        was_program_reporting = false;
                     }
 
-                    let now = Instant::now();
-                    let suppressed_agent = active_pending_release(&pending_release_for_task, now);
-                    if suppressed_agent.is_none() && release_was_active {
-                        has_process_probe = false;
-                        acquisition_started_at = None;
-                        last_content_change_at = None;
-                    }
-                    release_was_active = suppressed_agent.is_some();
                     let pid = child_pid.load(Ordering::Acquire);
                     let mut agent = agent_presence.current_agent();
-                    let authority = detection_authority_for_task.load(Ordering::Acquire);
-                    launch_block::pass_on_launch_block(&terminal, pid, now, &state_events, pane_id)
-                        .await;
+                    let checked_at = Instant::now();
+                    launch_block::pass_on_launch_block(
+                        &terminal,
+                        pid,
+                        checked_at,
+                        &state_events,
+                        pane_id,
+                    )
+                    .await;
                     report_self_reported_agent_shell_return(
                         &self_reported_agent_active_for_task,
+                        agent.is_some(),
                         pid,
-                        now,
+                        checked_at,
                         &mut last_self_reported_shell_check,
                         &state_events,
                         pane_id,
@@ -3071,10 +3130,26 @@ impl PaneRuntime {
                             render_notify.notify_one();
                         }
                     }
-                    if authority == DetectionAuthority::Program as u8 {
-                        continue;
+                    // A report can arrive during the awaits above, and an exit dated before
+                    // it is dropped.
+                    let now = Instant::now();
+                    let suppressed_agent = active_pending_release(&pending_release_for_task, now);
+                    if suppressed_agent.is_none() && release_was_active {
+                        has_process_probe = false;
+                        acquisition_started_at = None;
+                        last_content_change_at = None;
                     }
-                    let lifecycle_authority_active = authority == DetectionAuthority::Hook as u8;
+                    release_was_active = suppressed_agent.is_some();
+                    let authority = detection_authority_for_task.load(Ordering::Acquire);
+                    let program_reporting = authority == DetectionAuthority::Program as u8;
+                    let left_program = !program_reporting
+                        && left_program_authority_for_task.swap(false, Ordering::AcqRel);
+                    // The agent may have started with no acquisition window open, or outlasted one.
+                    if program_reporting && !was_program_reporting && agent.is_none() {
+                        acquisition_started_at = Some(now);
+                    }
+                    was_program_reporting = program_reporting;
+                    let lifecycle_authority_active = authority != DetectionAuthority::Process as u8;
                     let process_probe_input = ProcessProbeInput {
                         current_agent: agent,
                         suppressed_agent,
@@ -3115,13 +3190,17 @@ impl PaneRuntime {
                     }
                     let process_group_changed =
                         foreground_group_changed(foreground_pgid, last_foreground_pgid);
+                    // A program can report before its agent is identified, which takes
+                    // more probes.
+                    let probes_may_pause =
+                        lifecycle_authority_active && (agent.is_some() || !program_reporting);
                     let should_check_process = pid > 0 && {
                         let process_probe_input = ProcessProbeInput {
                             foreground_pgid,
                             ..process_probe_input
                         };
                         should_check_foreground_process(
-                            lifecycle_authority_active,
+                            probes_may_pause,
                             agent_job.in_background(),
                             process_probe_input,
                         )
@@ -3236,6 +3315,33 @@ impl PaneRuntime {
                                 }
                                 agent_changed = true;
                             }
+                        }
+                    }
+
+                    // With no agent tracked, a reset has no exit to lose.
+                    if agent_presence.current_agent().is_none() {
+                        program_left_for_process_for_task.store(false, Ordering::Release);
+                    }
+
+                    // `TerminalState::set_program_status_at` dropped the agent when the report began.
+                    if left_program && !agent_changed && !pending_foreground_shell_clear {
+                        if let Some(agent) = agent {
+                            pending_idle.clear();
+                            last_codex_prompt_ready = false;
+                            last_screen_scan_detection_content_seq = None;
+                            agent_startup_grace_until = Some(now + AGENT_STARTUP_GRACE_WINDOW);
+                            state = AgentState::Unknown;
+                            last_visible_idle = false;
+                            last_visible_blocker = false;
+                            last_visible_working = false;
+                            last_visible_signal_refresh = None;
+                            publish_agent_process_detected_event(
+                                state_events.clone(),
+                                pane_id,
+                                agent,
+                                now,
+                            )
+                            .await;
                         }
                     }
 
@@ -3393,6 +3499,8 @@ impl PaneRuntime {
             content_write_lock,
             detection_content_seq,
             detection_authority,
+            left_program_authority,
+            program_left_for_process,
             self_reported_agent_active,
             detect_reset_notify,
             pending_release,
@@ -3403,6 +3511,8 @@ impl PaneRuntime {
     }
 
     pub fn begin_graceful_release(&self, agent: Agent) {
+        self.program_left_for_process
+            .store(false, Ordering::Release);
         if let Ok(mut pending_release) = self.pending_release.lock() {
             *pending_release = Some(PendingAgentRelease {
                 agent,
@@ -3413,6 +3523,8 @@ impl PaneRuntime {
     }
 
     pub fn reset_agent_detection(&self) {
+        self.program_left_for_process
+            .store(false, Ordering::Release);
         self.detect_reset_notify.notify_one();
     }
 
@@ -3427,14 +3539,31 @@ impl PaneRuntime {
     }
 
     pub(crate) fn set_detection_authority(&self, authority: DetectionAuthority) {
+        // Before the authority below, so a detection loop that reads it finds this too.
+        if authority != DetectionAuthority::Program
+            && self.detection_authority.load(Ordering::Acquire) == DetectionAuthority::Program as u8
+        {
+            self.left_program_authority.store(true, Ordering::Release);
+        }
         let previous = self
             .detection_authority
             .swap(authority as u8, Ordering::AcqRel);
-        if previous != authority as u8
-            && (authority == DetectionAuthority::Hook
-                || previous == DetectionAuthority::Program as u8)
+        if authority == DetectionAuthority::Program {
+            self.left_program_authority.store(false, Ordering::Release);
+            self.program_left_for_process
+                .store(false, Ordering::Release);
+        } else if authority == DetectionAuthority::Process
+            && previous == DetectionAuthority::Program as u8
         {
-            self.detect_reset_notify.notify_one();
+            self.program_left_for_process.store(true, Ordering::Release);
+        }
+        if authority == DetectionAuthority::Hook {
+            // Detection tracked its agent through the report, and a reset now would lose an
+            // exit that comes right then.
+            let reported = self.program_left_for_process.swap(false, Ordering::AcqRel);
+            if previous == DetectionAuthority::Process as u8 && !reported {
+                self.detect_reset_notify.notify_one();
+            }
         }
     }
 
@@ -4046,6 +4175,8 @@ impl PaneRuntime {
             self.content_seq.clone(),
             self.detection_content_seq.clone(),
             self.detection_authority.clone(),
+            self.left_program_authority.clone(),
+            self.program_left_for_process.clone(),
             self.self_reported_agent_active.clone(),
             events,
         );
@@ -4194,6 +4325,8 @@ impl PaneRuntime {
                 content_write_lock: Arc::new(Mutex::new(())),
                 detection_content_seq: Arc::new(AtomicU64::new(0)),
                 detection_authority: Arc::new(AtomicU8::new(DetectionAuthority::Process as u8)),
+                left_program_authority: Arc::new(AtomicBool::new(false)),
+                program_left_for_process: Arc::new(AtomicBool::new(false)),
                 self_reported_agent_active: Arc::new(AtomicBool::new(false)),
                 detect_reset_notify: Arc::new(Notify::new()),
                 pending_release: Arc::new(Mutex::new(None)),
@@ -5547,6 +5680,8 @@ mod tests {
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
             detection_authority: Arc::new(AtomicU8::new(DetectionAuthority::Process as u8)),
+            left_program_authority: Arc::new(AtomicBool::new(false)),
+            program_left_for_process: Arc::new(AtomicBool::new(false)),
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
             preserve_processes_on_drop: true,
@@ -5587,6 +5722,8 @@ mod tests {
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
             detection_authority: Arc::new(AtomicU8::new(DetectionAuthority::Process as u8)),
+            left_program_authority: Arc::new(AtomicBool::new(false)),
+            program_left_for_process: Arc::new(AtomicBool::new(false)),
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
             preserve_processes_on_drop: true,

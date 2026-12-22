@@ -368,6 +368,15 @@ impl App {
             } else {
                 None
             };
+        let exit = match &ev {
+            AppEvent::StateChanged {
+                pane_id,
+                process_exited: true,
+                observed_at,
+                ..
+            } if self.pane_program_status_active(*pane_id) => Some((*pane_id, *observed_at)),
+            _ => None,
+        };
         let detection_pane = match &ev {
             AppEvent::ProgramStatusChanged { pane_id, .. }
             | AppEvent::ReportedAgentShellReturned { pane_id, .. }
@@ -406,6 +415,9 @@ impl App {
         }
         if let Some(pane_id) = detection_pane {
             self.sync_pane_detection_authority(pane_id);
+        }
+        if let Some((pane_id, observed_at)) = exit {
+            self.forget_report_ended_by_exit(pane_id, observed_at);
         }
         if terminal_cwd_reported {
             self.request_git_identity_refresh(Instant::now());
@@ -517,6 +529,30 @@ impl App {
             self.terminal_runtimes.get(terminal_id),
         ) {
             runtime.sync_detection_authority(terminal);
+        }
+    }
+
+    fn pane_program_status_active(&self, pane_id: crate::layout::PaneId) -> bool {
+        self.find_pane(pane_id)
+            .and_then(|(_, pane)| self.state.terminals.get(&pane.attached_terminal_id))
+            .is_some_and(|terminal| terminal.program_status_active())
+    }
+
+    /// An exit that ends a report also ends what the pane remembers of it, or the next
+    /// program's identical first report would be taken for a repeat by `ProgramStatusInbox`.
+    fn forget_report_ended_by_exit(&self, pane_id: crate::layout::PaneId, observed_at: Instant) {
+        let Some((_, pane)) = self.find_pane(pane_id) else {
+            return;
+        };
+        let terminal_id = &pane.attached_terminal_id;
+        if let (Some(terminal), Some(runtime)) = (
+            self.state.terminals.get(terminal_id),
+            self.terminal_runtimes.get(terminal_id),
+        ) {
+            // Another agent may still report beside the one that exited.
+            if !terminal.program_status_active() {
+                runtime.accept_reported_shell_return(observed_at);
+            }
         }
     }
 
