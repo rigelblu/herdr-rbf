@@ -233,6 +233,96 @@ mod tests {
         assert!(app.terminal_title_sidebar_changed(&spinner_only));
     }
 
+    #[tokio::test]
+    async fn reported_title_goes_when_the_shell_returns() {
+        for (bytes, expected) in title_sources() {
+            let (mut app, pane_id) = app_with_title(bytes);
+            app.handle_internal_event(crate::events::AppEvent::ReportedAgentShellReturned {
+                pane_id,
+                observed_at: std::time::Instant::now(),
+            });
+            assert_eq!(synced_title(&mut app, pane_id).as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn reported_title_goes_when_the_agent_process_exits() {
+        for (bytes, expected) in title_sources() {
+            let (mut app, pane_id) = app_with_title(bytes);
+            app.handle_internal_event(crate::events::AppEvent::AgentProcessDetected {
+                pane_id,
+                agent: Agent::Claude,
+                observed_at: std::time::Instant::now(),
+            });
+            app.handle_internal_event(crate::events::AppEvent::ProgramStatusChanged {
+                pane_id,
+                status: Some(crate::detect::ProgramStatus {
+                    state: AgentState::Working,
+                    agent: None,
+                }),
+                observed_at: std::time::Instant::now(),
+            });
+            app.handle_internal_event(crate::events::AppEvent::StateChanged {
+                pane_id,
+                agent: Some(Agent::Claude),
+                state: AgentState::Unknown,
+                visible_blocker: false,
+                visible_working: false,
+                process_exited: true,
+                observed_at: std::time::Instant::now(),
+            });
+            assert_eq!(synced_title(&mut app, pane_id).as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn reported_title_stays_when_an_older_shell_return_arrives() {
+        let observed_at = std::time::Instant::now();
+        let (mut app, pane_id) = app_with_title(title_sources()[0].0);
+        app.handle_internal_event(crate::events::AppEvent::ReportedAgentShellReturned {
+            pane_id,
+            observed_at,
+        });
+        assert_eq!(synced_title(&mut app, pane_id).as_deref(), Some("session"));
+    }
+
+    fn title_sources() -> [(&'static [u8], Option<&'static str>); 2] {
+        [
+            (b"\x1b]7501;state=working:title=c2Vzc2lvbg==\x07", None),
+            (b"\x1b]0;window\x07", Some("window")),
+        ]
+    }
+
+    fn app_with_title(bytes: &[u8]) -> (App, PaneId) {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("one")];
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0]
+            .terminal_id(pane_id)
+            .unwrap()
+            .clone();
+        let runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(80, 24, b"");
+        runtime.test_process_pty_bytes(bytes);
+        app.terminal_runtimes.insert(terminal_id, runtime);
+        app.render_dirty.request_terminal_title(pane_id);
+        assert!(synced_title(&mut app, pane_id).is_some());
+        (app, pane_id)
+    }
+
+    fn synced_title(app: &mut App, pane_id: PaneId) -> Option<String> {
+        app.sync_pending_terminal_titles();
+        app.render_dirty.take();
+        app.pane_info(0, pane_id).unwrap().terminal_title
+    }
+
     fn pane_updated_events(event_hub: &crate::api::EventHub) -> usize {
         event_hub
             .events_after(0)

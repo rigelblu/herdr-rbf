@@ -2403,6 +2403,7 @@ impl PaneRuntime {
     ) -> crate::handoff_runtime::HandoffRuntimeState {
         let child_pid = self.child_pid.load(Ordering::Acquire);
         let (rows, cols, cell_width_px, cell_height_px) = self.current_size.get();
+        let (terminal_title, reported_title) = self.terminal.ghostty.terminal_titles();
         crate::handoff_runtime::HandoffRuntimeState {
             pane_id,
             child_pid,
@@ -2416,7 +2417,8 @@ impl PaneRuntime {
             },
             keyboard_protocol_ansi: self.terminal.kitty_keyboard_state_ansi(),
             input_state: self.input_state(),
-            terminal_title: self.terminal_title(),
+            terminal_title,
+            reported_title,
             initial_history_ansi: None,
             agent_state: None,
             program_status: None,
@@ -2634,6 +2636,7 @@ impl PaneRuntime {
             keyboard_protocol_ansi,
             input_state,
             terminal_title,
+            reported_title,
             initial_history_ansi,
             agent_state: _,
             program_status,
@@ -2657,7 +2660,7 @@ impl PaneRuntime {
         let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
         pane_terminal.apply_host_terminal_theme(host_terminal_theme);
         let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
-        pane_terminal.seed_terminal_title(terminal_title);
+        pane_terminal.seed_terminal_title(terminal_title, reported_title);
         if let Some(input_state) = input_state {
             pane_terminal.seed_handoff_input_state(input_state);
         }
@@ -5534,6 +5537,55 @@ mod tests {
                 modify_other_keys: true,
                 color_scheme_reporting: true,
             })
+        );
+    }
+
+    #[cfg(unix)]
+    fn handoff_round_trip(bytes: &[u8]) -> crate::handoff_runtime::HandoffRuntimeState {
+        let runtime = PaneRuntime::test_with_screen_bytes(80, 24, b"");
+        runtime.test_process_pty_bytes(bytes);
+        let saved = serde_json::to_string(&runtime.handoff_runtime_state(12)).unwrap();
+        serde_json::from_str(&saved).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn restored_title_after_an_unnamed_report(
+        state: crate::handoff_runtime::HandoffRuntimeState,
+    ) -> (Option<String>, Option<String>) {
+        let runtime = PaneRuntime::test_with_screen_bytes(80, 24, b"");
+        runtime
+            .terminal
+            .ghostty
+            .seed_terminal_title(state.terminal_title, state.reported_title);
+        let restored = runtime.terminal_title();
+        runtime.test_process_pty_bytes(b"\x1b]7501;state=idle\x07");
+        (restored, runtime.terminal_title())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handoff_reported_title_keeps_where_it_came_from() {
+        let state = handoff_round_trip(b"\x1b]7501;state=idle:title=c2Vzc2lvbg==\x07");
+
+        assert_eq!(state.reported_title.as_deref(), Some("session"));
+        assert_eq!(state.terminal_title, None);
+        assert_eq!(
+            restored_title_after_an_unnamed_report(state),
+            (Some("session".to_string()), None)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handoff_reported_title_absent_keeps_a_window_title() {
+        let state = handoff_round_trip(b"\x1b]0;window\x07");
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json.get("reported_title").is_none());
+
+        assert_eq!(state.terminal_title.as_deref(), Some("window"));
+        assert_eq!(
+            restored_title_after_an_unnamed_report(state),
+            (Some("window".to_string()), Some("window".to_string()))
         );
     }
 
