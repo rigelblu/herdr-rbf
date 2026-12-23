@@ -212,12 +212,15 @@ impl App {
             observed_at,
         } = &ev
         {
-            if self
+            if let Some(runtime) = self
                 .find_pane(*pane_id)
                 .and_then(|(_, pane)| self.terminal_runtimes.get(&pane.attached_terminal_id))
-                .is_some_and(|runtime| !runtime.accept_reported_shell_return(*observed_at))
             {
-                return Vec::new();
+                if !runtime.accept_reported_shell_return(*observed_at) {
+                    return Vec::new();
+                }
+                self.render_dirty.request_terminal_title(*pane_id);
+                self.render_notify.notify_one();
             }
         }
 
@@ -550,8 +553,11 @@ impl App {
             self.terminal_runtimes.get(terminal_id),
         ) {
             // Another agent may still report beside the one that exited.
-            if !terminal.program_status_active() {
-                runtime.accept_reported_shell_return(observed_at);
+            if !terminal.program_status_active()
+                && runtime.accept_reported_shell_return(observed_at)
+            {
+                self.render_dirty.request_terminal_title(pane_id);
+                self.render_notify.notify_one();
             }
         }
     }

@@ -396,6 +396,30 @@ fn wait_for_output(socket_path: &Path, pane_id: &str, needle: &str) {
     );
 }
 
+fn wait_for_terminal_title(socket_path: &Path, pane_id: &str, expected: Option<&str>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = request(
+            socket_path,
+            serde_json::json!({
+                "id": "test:pane:title",
+                "method": "pane.get",
+                "params": {"pane_id": pane_id}
+            }),
+        );
+        assert_ok(response.clone());
+        let title = response["result"]["pane"]["terminal_title"].as_str();
+        if title == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "terminal title is {title:?}, expected {expected:?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     let mut last_text = String::new();
@@ -1035,7 +1059,7 @@ fn live_handoff_preserves_pane_process_io() {
         .to_string();
 
     let command = format!(
-        "sh -c 'echo READY $$ > {}; trap \"echo HUP >> {}\" HUP; while read line; do echo got:$line; echo got:$line >> {}; done'",
+        "sh -c 'printf \"\\033]7501;state=idle:title=c2Vzc2lvbg==\\007\"; echo READY $$ > {}; trap \"echo HUP >> {}\" HUP; while read line; do [ $line = unnamed ] && printf \"\\033]7501;state=idle\\007\"; echo got:$line; echo got:$line >> {}; done'",
         marker.display(),
         hup_marker.display(),
         received_marker.display()
@@ -1092,6 +1116,7 @@ fn live_handoff_preserves_pane_process_io() {
         }),
     ));
     wait_for_output(&api_socket, &pane_id, "got:before_replay");
+    wait_for_terminal_title(&api_socket, &pane_id, Some("session"));
 
     assert_ok(request(
         &api_socket,
@@ -1136,6 +1161,16 @@ fn live_handoff_preserves_pane_process_io() {
         Duration::from_secs(5),
     );
     wait_for_output(&api_socket, &pane_id, "got:after-handoff");
+    wait_for_terminal_title(&api_socket, &pane_id, Some("session"));
+    assert_ok(request(
+        &api_socket,
+        serde_json::json!({
+            "id": "test:pane:unnamed",
+            "method": "pane.send_input",
+            "params": {"pane_id": pane_id, "text": "unnamed", "keys": ["Enter"]}
+        }),
+    ));
+    wait_for_terminal_title(&api_socket, &pane_id, None);
     assert_ok(request(
         &api_socket,
         serde_json::json!({

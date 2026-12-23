@@ -1,5 +1,9 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use base64::Engine;
 use tracing::info;
 
 use crate::detect::{parse_agent_label, AgentState, ProgramStatus};
@@ -501,6 +505,7 @@ pub(super) struct AgentOscStateTracker {
     collector: OscStreamCollector,
     latest_title: Option<String>,
     terminal_title: Option<String>,
+    terminal_title_reported_at: Option<Instant>,
     latest_progress: Option<String>,
     status_queries: Vec<ProgramStatusQuery>,
     status_reports: Vec<Option<ProgramStatus>>,
@@ -514,10 +519,11 @@ pub(super) struct ProgramStatusQuery {
 
 impl AgentOscStateTracker {
     pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
-        let (collector, latest_title, terminal_title, latest_progress) = (
+        let (collector, latest_title, terminal_title, reported_at, latest_progress) = (
             &mut self.collector,
             &mut self.latest_title,
             &mut self.terminal_title,
+            &mut self.terminal_title_reported_at,
             &mut self.latest_progress,
         );
         let mut terminal_title_changed = false;
@@ -531,6 +537,7 @@ impl AgentOscStateTracker {
                     let title = (!title.is_empty()).then_some(title);
                     terminal_title_changed |= *terminal_title != title;
                     *terminal_title = title.clone();
+                    *reported_at = None;
                     *latest_title = title;
                 }
                 b"9" => {
@@ -541,7 +548,17 @@ impl AgentOscStateTracker {
                     self.status_queries
                         .push(ProgramStatusQuery { end_offset, bel });
                 }
-                b"7501" => self.status_reports.extend(parse_program_status(payload)),
+                b"7501" => {
+                    let Some((status, name)) = parse_program_status(payload) else {
+                        return;
+                    };
+                    self.status_reports.push(status);
+                    if name.is_some() || reported_at.is_some() {
+                        *reported_at = name.is_some().then(Instant::now);
+                        terminal_title_changed |= *terminal_title != name;
+                        *terminal_title = name;
+                    }
+                }
                 _ => {}
             }
         });
@@ -561,8 +578,29 @@ impl AgentOscStateTracker {
     }
 
     #[cfg(unix)]
-    pub(super) fn seed_terminal_title(&mut self, title: Option<String>) {
-        self.terminal_title = title;
+    pub(super) fn terminal_titles(&self) -> (Option<String>, Option<String>) {
+        let title = self.terminal_title.clone();
+        if self.terminal_title_reported_at.is_some() {
+            (None, title)
+        } else {
+            (title, None)
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn seed_terminal_title(&mut self, window: Option<String>, reported: Option<String>) {
+        self.terminal_title_reported_at = reported.is_some().then(Instant::now);
+        self.terminal_title = reported.or(window);
+    }
+
+    pub(super) fn clear_reported_title(&mut self, observed_at: Instant) {
+        if self
+            .terminal_title_reported_at
+            .is_some_and(|at| at <= observed_at)
+        {
+            self.terminal_title_reported_at = None;
+            self.terminal_title = None;
+        }
     }
 
     /// Returns the latest retained OSC title, or `""` if none has been seen or
@@ -588,14 +626,14 @@ impl AgentOscStateTracker {
     }
 }
 
-// `Some(None)` is an explicit root clear. Absent and empty ids both address the root.
-fn parse_program_status(payload: &[u8]) -> Option<Option<ProgramStatus>> {
+fn parse_program_status(payload: &[u8]) -> Option<(Option<ProgramStatus>, Option<String>)> {
     const MAX_PAYLOAD_BYTES: usize = 4096 - b"\x1b]7501;".len() - b"\x1b\\".len();
     if payload.len() > MAX_PAYLOAD_BYTES || payload.iter().any(|b| b.is_ascii_control()) {
         return None;
     }
     let mut state = None;
     let mut agent = None;
+    let mut title = None;
     for pair in std::str::from_utf8(payload).ok()?.split(':') {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
@@ -609,6 +647,7 @@ fn parse_program_status(payload: &[u8]) -> Option<Option<ProgramStatus>> {
             "state" => state = Some(value),
             "app" if value.len() > 32 => return None,
             "app" => agent = parse_agent_label(value),
+            "title" => title = Some(value),
             _ => {}
         }
     }
@@ -616,10 +655,21 @@ fn parse_program_status(payload: &[u8]) -> Option<Option<ProgramStatus>> {
         "working" => AgentState::Working,
         "blocked" => AgentState::Blocked,
         "idle" | "done" | "error" => AgentState::Idle,
-        "clear" => return Some(None),
+        "clear" => return Some((None, None)),
         _ => return None,
     };
-    Some(Some(ProgramStatus { state, agent }))
+    let status = ProgramStatus { state, agent };
+    Some((Some(status), title.and_then(decode_reported_title)))
+}
+
+fn decode_reported_title(value: &str) -> Option<String> {
+    const BASE64: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let text = String::from_utf8(BASE64.decode(value).ok()?).ok()?;
+    let title = sanitize_agent_osc_string(text.as_bytes(), AGENT_OSC_MAX_CHARS);
+    (!title.is_empty()).then_some(title)
 }
 
 /// Splits an OSC body at the first `;`, returning `(command, payload)`.
@@ -1117,10 +1167,178 @@ mod tests {
     fn handoff_seed_does_not_restore_agent_detection_evidence() {
         let mut tracker = AgentOscStateTracker::default();
 
-        tracker.seed_terminal_title(Some("✳ restored title".into()));
+        tracker.seed_terminal_title(Some("✳ restored title".into()), None);
 
         assert_eq!(tracker.terminal_title(), Some("✳ restored title"));
         assert_eq!(tracker.latest_title(), "");
+
+        tracker.seed_terminal_title(None, Some("session".into()));
+
+        assert_eq!(tracker.terminal_title(), Some("session"));
+        assert_eq!(tracker.latest_title(), "");
+    }
+
+    fn name_report(state: &str, name: &str) -> Vec<u8> {
+        use base64::Engine;
+        let name = base64::engine::general_purpose::STANDARD.encode(name);
+        format!("\x1b]7501;state={state}:title={name}\x1b\\").into_bytes()
+    }
+
+    fn report_body(body: &str) -> Vec<u8> {
+        format!("\x1b]7501;{body}\x1b\\").into_bytes()
+    }
+
+    fn named_tracker() -> AgentOscStateTracker {
+        let mut t = AgentOscStateTracker::default();
+        t.observe(&name_report("idle", "session"));
+        t
+    }
+
+    fn window_titled_tracker() -> AgentOscStateTracker {
+        let mut t = AgentOscStateTracker::default();
+        t.observe(b"\x1b]0;window\x07");
+        t
+    }
+
+    #[test]
+    fn reported_title_shows_for_every_state_but_clear() {
+        for state in ["working", "blocked", "idle", "done", "error"] {
+            let mut t = window_titled_tracker();
+            assert!(t.observe(&name_report(state, "session")), "{state}");
+            assert_eq!(t.terminal_title(), Some("session"), "{state}");
+            assert!(!t.observe(&name_report(state, "session")), "{state}");
+            assert!(t.observe(&name_report(state, "renamed")), "{state}");
+            assert_eq!(t.terminal_title(), Some("renamed"), "{state}");
+        }
+    }
+
+    #[test]
+    fn reported_title_gives_way_to_a_window_title() {
+        for (bytes, expected) in [
+            (b"\x1b]0;window\x07".as_slice(), Some("window")),
+            (b"\x1b]2;window\x07".as_slice(), Some("window")),
+            (b"\x1b]0;\x07".as_slice(), None),
+            (b"\x1b]2;\x07".as_slice(), None),
+        ] {
+            let mut t = named_tracker();
+            assert!(t.observe(bytes));
+            assert_eq!(t.terminal_title(), expected);
+            assert!(!t.observe(&report_body("state=idle")));
+            assert_eq!(t.terminal_title(), expected);
+        }
+    }
+
+    #[test]
+    fn reported_title_is_taken_over_by_the_same_window_title() {
+        let mut t = named_tracker();
+        assert!(!t.observe(b"\x1b]0;session\x07"));
+        assert!(!t.observe(&report_body("state=idle")));
+        assert_eq!(t.terminal_title(), Some("session"));
+    }
+
+    #[test]
+    fn reported_title_goes_with_a_report_that_has_no_name() {
+        let clear_with_name = name_report("clear", "session");
+        for bytes in [
+            report_body("state=idle"),
+            report_body("state=clear"),
+            clear_with_name,
+            report_body("state=idle:title="),
+        ] {
+            let mut t = named_tracker();
+            assert!(t.observe(&bytes));
+            assert_eq!(t.terminal_title(), None);
+
+            let mut t = window_titled_tracker();
+            assert!(!t.observe(&bytes));
+            assert_eq!(t.terminal_title(), Some("window"));
+        }
+    }
+
+    #[test]
+    fn reported_title_ignores_reports_herdr_ignores() {
+        for body in [
+            "state=idle:id=child:title=b3RoZXI=",
+            "state=idle:id=child",
+            "state=paused:title=b3RoZXI=",
+            "title=b3RoZXI=",
+        ] {
+            let mut t = named_tracker();
+            assert!(!t.observe(&report_body(body)), "{body}");
+            assert_eq!(t.terminal_title(), Some("session"), "{body}");
+        }
+    }
+
+    #[test]
+    fn reported_title_keeps_any_language_and_emoji() {
+        let mut t = AgentOscStateTracker::default();
+        t.observe(&name_report("idle", "修复标题 🙂"));
+        assert_eq!(t.terminal_title(), Some("修复标题 🙂"));
+    }
+
+    #[test]
+    fn reported_title_accepts_unpadded_base64() {
+        let mut t = AgentOscStateTracker::default();
+        t.observe(&report_body("state=idle:title=YWJjZA"));
+        assert_eq!(t.terminal_title(), Some("abcd"));
+    }
+
+    #[test]
+    fn reported_title_is_cut_like_a_window_title() {
+        let mut t = AgentOscStateTracker::default();
+        t.observe(&name_report("idle", &"名".repeat(300)));
+        assert_eq!(t.terminal_title(), Some("名".repeat(256).as_str()));
+    }
+
+    #[test]
+    fn reported_title_survives_a_split_report() {
+        let bytes = name_report("idle", "session");
+        let mut t = AgentOscStateTracker::default();
+        let (first, second) = bytes.split_at(bytes.len() / 2);
+        assert!(!t.observe(first));
+        assert!(t.observe(second));
+        assert_eq!(t.terminal_title(), Some("session"));
+    }
+
+    #[test]
+    fn reported_title_that_is_unreadable_keeps_the_status() {
+        // Not base64, not UTF-8, and nothing left once control characters go.
+        for name in ["!!!", "//4=", "AQI="] {
+            let mut t = named_tracker();
+            t.take_status_reports();
+            t.observe(&report_body(&format!("state=working:title={name}")));
+            assert_eq!(t.terminal_title(), None, "{name}");
+            assert_eq!(
+                t.take_status_reports(),
+                vec![Some(ProgramStatus {
+                    state: AgentState::Working,
+                    agent: None,
+                })],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn reported_title_leaves_a_codex_window_title_alone() {
+        let mut t = window_titled_tracker();
+        assert!(!t.observe(&report_body("state=working:app=codex:kind=turn")));
+        assert_eq!(t.terminal_title(), Some("window"));
+    }
+
+    #[test]
+    fn reported_title_stays_out_of_detection() {
+        let (tx, _rx) = mpsc::channel(4);
+        let terminal = crate::ghostty::Terminal::new(80, 24, 100).unwrap();
+        let pane = super::super::GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+        pane.process_pty_bytes(
+            PaneId::from_raw(1),
+            0,
+            &name_report("idle", "⠋ working"),
+            &tx,
+        );
+        assert_eq!(pane.terminal_title().as_deref(), Some("⠋ working"));
+        assert_eq!(pane.agent_osc_title(), "");
     }
 
     #[test]

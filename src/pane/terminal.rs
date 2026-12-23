@@ -323,6 +323,8 @@ impl PaneTerminal {
         // Let the next program report the same state as the one that just exited.
         inbox.latest = None;
         inbox.launch_block.shell_returned();
+        drop(inbox);
+        self.ghostty.clear_reported_title(observed_at);
         true
     }
 
@@ -1433,9 +1435,23 @@ impl GhosttyPaneTerminal {
     }
 
     #[cfg(unix)]
-    pub fn seed_terminal_title(&self, title: Option<String>) {
+    pub fn terminal_titles(&self) -> (Option<String>, Option<String>) {
+        self.core
+            .lock()
+            .map(|core| core.agent_osc_state.terminal_titles())
+            .unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    pub fn seed_terminal_title(&self, window: Option<String>, reported: Option<String>) {
         if let Ok(mut core) = self.core.lock() {
-            core.agent_osc_state.seed_terminal_title(title);
+            core.agent_osc_state.seed_terminal_title(window, reported);
+        }
+    }
+
+    fn clear_reported_title(&self, observed_at: Instant) {
+        if let Ok(mut core) = self.core.lock() {
+            core.agent_osc_state.clear_reported_title(observed_at);
         }
     }
 
