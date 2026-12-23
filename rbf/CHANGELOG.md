@@ -8,6 +8,17 @@ Flavour releases use the version in `rbf/RBF_VERSION`; upstream's release histor
 
 ---
 
+# 🔵⋯ v0.18.0 (2026-12-23)
+## 🟠⋯ Added for End Users
+- 2026-12-23 - feat | I can trust the status on each agent's tab, because Claude, Codex, agy and Pi now tell herdr themselves (upstream #6349). agy shows working while it writes, Pi shows it needs me when it asks something, and Claude shows working until its background job ends. An agent that was already running when you install keeps its old status until you restart it. Known gap, there before this release: a Claude tab showing the question form can still read idle (#hrdr-50)
+- 2026-12-23 - feat | herdr-rbf now builds on upstream Herdr's master `fc0f99a5` (2026-12-05), with every fork feature carried. Upstream also reads the current Copilot CLI's status better. The install closes every attached tab, so reattach them afterwards with `herdr-agent attach` (#hrdr-50)
+
+## 🟠⋯ Fixed for End Users
+- 2026-12-23 - fix | Launching agy raises no false alert, even when it starts slowly: herdr waits out the "sign in required" agy reports for a moment at every launch. A real sign-in request, or anything else that needs you right at launch, shows about 2 seconds later than it otherwise would (#hrdr-50)
+- 2026-12-23 - fix | After a restart, an agent that reports its own status comes back to the conversation it was in, and one you quit stays gone (#hrdr-50)
+
+---
+
 # 🔵⋯ v0.17.2 (2026-12-03)
 ## 🟠⋯ Fixed for End Users
 - 2026-12-03 - fix | Every program in a herdr pane, not only the agents `herdr-agent` starts, reaches cmux RBF with every `cmux` command: a plain shell, pi, agy and a restored codex now get cmux RBF's own CLI, so the Agent Pane and cmux RBF's other commands work there. A herdr server carries the CLI of the cmux whose tab started it, until it restarts; servers already running get it at their next restart (#hrdr-49)
