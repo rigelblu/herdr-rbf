@@ -6,17 +6,38 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use super::terminal::{PaneTerminal, ProgramStatusReport};
-use crate::detect::AgentState;
+use crate::detect::{Agent, AgentState};
 use crate::events::AppEvent;
 use crate::layout::PaneId;
 
 const LAUNCH_BLOCK_WAIT: Duration = Duration::from_secs(2);
+const SIGN_IN_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct LaunchBlock {
     /// How many more reads with reports count as a program's first.
     starting_reads: u8,
-    held: Option<ProgramStatusReport>,
+    held: Option<Held>,
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    report: ProgramStatusReport,
+    waiting_since: Instant,
+}
+
+impl Held {
+    fn may_be_agy_signing_in(&self, now: Instant) -> bool {
+        let (since, status) = self.report;
+        let agent = status.and_then(|status| status.agent);
+        agent.is_none_or(|agent| agent == Agent::Antigravity)
+            && now.saturating_duration_since(since) < SIGN_IN_LIMIT
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.waiting_since) >= LAUNCH_BLOCK_WAIT
+            || now.saturating_duration_since(self.report.0) >= SIGN_IN_LIMIT
+    }
 }
 
 impl LaunchBlock {
@@ -42,9 +63,14 @@ impl LaunchBlock {
         let (_, status) = report;
         let blocked = status.is_some_and(|status| status.state == AgentState::Blocked);
         let first = self.starting_reads > 0 || previous.is_none_or(|(_, status)| status.is_none());
-        match self.held {
-            Some((since, _)) if blocked => self.held = Some((since, status)),
-            None if blocked && first => self.held = Some(report),
+        match &mut self.held {
+            Some(held) if blocked => held.report.1 = status,
+            None if blocked && first => {
+                self.held = Some(Held {
+                    report,
+                    waiting_since: report.0,
+                });
+            }
             _ => {
                 self.held = None;
                 if self.starting_reads == 1 {
@@ -64,9 +90,14 @@ impl LaunchBlock {
         self.held = None;
     }
 
-    fn due(&self, now: Instant) -> Option<ProgramStatusReport> {
-        self.held
-            .filter(|(since, _)| now.saturating_duration_since(*since) >= LAUNCH_BLOCK_WAIT)
+    /// Keep waiting after the sign-in line leaves: agy can clear it before taking the
+    /// report back.
+    fn saw_signing_in(&mut self, seen: Held, now: Instant) {
+        if let Some(held) = &mut self.held {
+            if held.report == seen.report {
+                held.waiting_since = held.waiting_since.max(now);
+            }
+        }
     }
 
     fn release(
@@ -76,7 +107,7 @@ impl LaunchBlock {
         checked_at: Instant,
         latest: &mut Option<ProgramStatusReport>,
     ) -> Option<ProgramStatusReport> {
-        if self.held != Some(due) {
+        if self.held.is_none_or(|held| held.report != due) {
             return None;
         }
         if shell_idle {
@@ -101,9 +132,19 @@ pub(super) async fn pass_on_launch_block(
     state_events: &mpsc::Sender<AppEvent>,
     pane_id: PaneId,
 ) {
-    let Some(due) = terminal.with_launch_block(|block, _| block.due(now)) else {
+    let Some(held) = terminal.with_launch_block(|block, _| block.held) else {
         return;
     };
+    if held.may_be_agy_signing_in(now)
+        && crate::detect::agy_is_signing_in(&terminal.detection_text())
+    {
+        terminal.with_launch_block(|block, _| block.saw_signing_in(held, now));
+        return;
+    }
+    if !held.is_due(now) {
+        return;
+    }
+    let due = held.report;
     let shell_idle = pid != 0
         && tokio::task::spawn_blocking(move || crate::detect::pane_shell_is_idle(pid))
             .await
@@ -124,7 +165,7 @@ pub(super) async fn pass_on_launch_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::detect::{Agent, ProgramStatus};
+    use crate::detect::ProgramStatus;
     use crate::pane::terminal::GhosttyPaneTerminal;
 
     const QUERY: &[u8] = b"\x1b]7501;?\x07";
@@ -208,6 +249,70 @@ mod tests {
         );
         assert!(pass(&pane, 0, due).await.is_empty());
         assert!(queued(&pane).is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocked_waits_while_agy_signs_in_and_two_seconds_more() {
+        for blocked in [BLOCKED, b"\x1b]7501;state=blocked:app=agy\x07".as_slice()] {
+            let pane = new_pane();
+            read(&pane, "\u{28fe} Signing in...".as_bytes());
+            read(&pane, blocked);
+            let report = latest(&pane).unwrap();
+            let last_seen = report.0 + 5 * LAUNCH_BLOCK_WAIT;
+            assert!(pass(&pane, 0, last_seen).await.is_empty());
+
+            read(&pane, b"\x1b[2J\x1b[HSelect login method");
+            let early = last_seen + LAUNCH_BLOCK_WAIT - Duration::from_millis(1);
+            assert!(pass(&pane, 0, early).await.is_empty());
+            let due = last_seen + LAUNCH_BLOCK_WAIT;
+            assert_eq!(pass(&pane, 0, due).await, [report]);
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_comes_out_when_signing_in_takes_too_long() {
+        let pane = new_pane();
+        read(&pane, "\u{28fe} Signing in...".as_bytes());
+        read(&pane, BLOCKED);
+        let held_at = reported_at(&pane);
+        let early = held_at + SIGN_IN_LIMIT - Duration::from_millis(1);
+        assert!(pass(&pane, 0, early).await.is_empty());
+
+        assert_eq!(
+            pass(&pane, 0, held_at + SIGN_IN_LIMIT).await,
+            [(held_at, status(AgentState::Blocked))]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_sign_in_line_or_another_agent_waits_two_seconds() {
+        let left_behind = "\u{28fe} Signing in...\r\n$ agy".as_bytes();
+        let last_line = "\u{28fe} Signing in...".as_bytes();
+        for (screen, blocked) in [
+            (left_behind, BLOCKED),
+            (last_line, b"\x1b]7501;state=blocked:app=pi\x07".as_slice()),
+        ] {
+            let pane = new_pane();
+            read(&pane, screen);
+            read(&pane, blocked);
+            let due = reported_at(&pane) + LAUNCH_BLOCK_WAIT;
+            assert_eq!(pass(&pane, 0, due).await.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_seen_for_one_report_does_not_move_the_next_ones_wait() {
+        let pane = new_pane();
+        read(&pane, BLOCKED);
+        let first = pane.with_launch_block(|block, _| block.held.unwrap());
+        read(&pane, IDLE);
+        read(&pane, CLEAR);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        read(&pane, BLOCKED);
+        let due = reported_at(&pane) + LAUNCH_BLOCK_WAIT;
+        pane.with_launch_block(|block, _| block.saw_signing_in(first, due));
+
+        assert_eq!(pass(&pane, 0, due).await.len(), 1);
     }
 
     #[test]
@@ -457,7 +562,8 @@ mod tests {
         let mut block = LaunchBlock::default();
         assert!(block.holds(first, None));
         let checked_at = first.0 + LAUNCH_BLOCK_WAIT;
-        let due = block.due(checked_at).unwrap();
+        let held = block.held.filter(|held| held.is_due(checked_at)).unwrap();
+        let due = held.report;
 
         let newer = (checked_at + Duration::from_millis(1), blocked);
         assert!(block.holds(newer, Some(first)));
@@ -466,7 +572,9 @@ mod tests {
         assert_eq!(block.release(due, true, checked_at, &mut latest), None);
         assert_eq!(latest, Some(newer));
         let next_check = checked_at + Duration::from_millis(300);
-        let due = block.due(next_check).expect("no longer held");
+        let held = block.held.expect("no longer held");
+        assert!(held.is_due(next_check));
+        let due = held.report;
         assert_eq!(
             block.release(due, false, next_check, &mut latest),
             Some(first)

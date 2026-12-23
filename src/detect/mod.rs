@@ -324,6 +324,16 @@ pub fn detect_agent_with_osc(
             visible_working: false,
         };
     };
+    // Here and not in agy's manifest: a downloaded manifest replaces the bundled one.
+    if agent == Agent::Antigravity && agy_is_signing_in(screen_content) {
+        return AgentDetection {
+            state: AgentState::Unknown,
+            skip_state_update: true,
+            visible_idle: false,
+            visible_blocker: false,
+            visible_working: false,
+        };
+    }
     manifest::detect_with_osc(
         agent,
         manifest::DetectionInput {
@@ -332,6 +342,20 @@ pub fn detect_agent_with_osc(
             osc_progress,
         },
     )
+}
+
+/// True while agy signs itself in at launch: its last line is a spinner, then exactly
+/// "Signing in...". The spinner isn't work, and the "blocked" agy reports meanwhile
+/// needs nobody. Anything below that line means it's an old one.
+pub(crate) fn agy_is_signing_in(screen_content: &str) -> bool {
+    let last_line = screen_content
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty());
+    last_line.is_some_and(|line| {
+        let label = line.trim_start_matches(|c| ('\u{2801}'..='\u{28ff}').contains(&c));
+        label.len() < line.len() && label.trim_start() == "Signing in..."
+    })
 }
 
 pub(crate) fn full_lifecycle_hook_authority(source: &str, agent_label: &str) -> bool {
@@ -992,6 +1016,25 @@ mod tests {
     }
 
     // ---- Agent identification ----
+
+    #[test]
+    fn agy_signing_in_says_nothing_about_its_state() {
+        let signing_in = "Welcome to the Antigravity CLI.\n  \u{28fe} Signing in...\n";
+        let detection = detect_agent(Some(Agent::Antigravity), signing_in);
+        assert!(detection.skip_state_update);
+        assert_eq!(detection.state, AgentState::Unknown);
+        assert!(!detect_agent(Some(Agent::Pi), signing_in).skip_state_update);
+
+        for other in [
+            "\u{28fe} Signing in the test user",
+            "\u{28fe} Generating...",
+            "Signing in...",
+            "\u{28fe} Signing in...\n? for shortcuts",
+        ] {
+            let detection = detect_agent(Some(Agent::Antigravity), other);
+            assert!(!detection.skip_state_update, "{other}");
+        }
+    }
 
     #[test]
     fn identify_known_agents() {
