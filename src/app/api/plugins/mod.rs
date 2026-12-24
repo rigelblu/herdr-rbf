@@ -978,18 +978,39 @@ action = "open"
     /// Wait for non-empty contents at `path`. Shell `>` creates the file empty
     /// before the command writes, so waiting on existence alone can read EOF.
     /// `pump` advances any event loop the command depends on.
-    fn read_capture_when_ready(path: &std::path::Path, mut pump: impl FnMut()) -> String {
+    fn read_capture_when_ready(path: &std::path::Path, pump: impl FnMut()) -> String {
+        read_capture_until(path, pump, |contents| !contents.is_empty())
+    }
+
+    /// A shell can write a multi-line capture in pieces, so non-empty contents
+    /// can still be missing lines.
+    #[cfg(unix)]
+    fn read_capture_lines_when_ready(path: &std::path::Path, lines: usize) -> String {
+        read_capture_until(
+            path,
+            || {},
+            |contents| contents.matches('\n').count() >= lines,
+        )
+    }
+
+    fn read_capture_until(
+        path: &std::path::Path,
+        mut pump: impl FnMut(),
+        ready: impl Fn(&str) -> bool,
+    ) -> String {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut last_contents = None;
         loop {
             pump();
             if let Ok(contents) = std::fs::read_to_string(path) {
-                if !contents.is_empty() {
+                if ready(&contents) {
                     return contents;
                 }
+                last_contents = Some(contents);
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "plugin command did not write {} within deadline",
+                "plugin command did not finish writing {} within deadline; last contents: {last_contents:?}",
                 path.display()
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1994,7 +2015,7 @@ command = ["sh", "-c", "printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \"$PWD\" \
         };
         assert!(app.state.plugin_panes.contains_key(&opened_pane_id));
 
-        let text = read_capture_when_ready(&capture, || {});
+        let text = read_capture_lines_when_ready(&capture, 9);
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some(canonical_path_string(&root).as_str()));
         assert_eq!(lines.next(), Some("example.pane"));
@@ -2093,7 +2114,7 @@ command = ["sh", "-c", "printf '%s\n%s\n%s\n' \"$HERDR_PLUGIN_ROOT\" \"$HERDR_PL
             panic!("expected plugin pane opened response: {open}");
         };
 
-        let text = read_capture_when_ready(&capture, || {});
+        let text = read_capture_lines_when_ready(&capture, 3);
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some(canonical_path_string(&root).as_str()));
         assert_eq!(
