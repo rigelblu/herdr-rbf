@@ -343,6 +343,51 @@ fn attached_terminal_invalidates_changed_or_resized_selection_with_feedback() {
 }
 
 #[test]
+fn attached_terminal_selection_handoff_cancel_behavior() {
+    // A size handoff redraws the pane under an attached surface of the same size.
+    for selected_cells_change in [false, true] {
+        let mut config = Config::default();
+        config.ui.copy_on_select = true;
+        let mut state =
+            ClientShellState::new(ClientShellConfig::from_config(&config).with_attached_terminal());
+        state.set_snapshot(Box::new(snapshot()));
+        state.set_pane_surface(surface());
+        state.set_endpoint_methods(Some(vec!["pane.selection.read".into()]));
+        state.compose(4, 2).expect("initial attached frame");
+        let mouse = |kind, column| {
+            RawInputEvent::Mouse(MouseEvent {
+                kind,
+                column,
+                row: 0,
+                modifiers: KeyModifiers::empty(),
+            })
+        };
+        state.handle_raw_events(vec![mouse(MouseEventKind::Down(MouseButton::Left), 0)]);
+        state.handle_raw_events(vec![mouse(MouseEventKind::Drag(MouseButton::Left), 2)]);
+
+        let mut handed_off = state.pane_surface.clone().expect("pane surface");
+        handed_off.surface_revision += 1;
+        handed_off.panes[0].content_revision += 2;
+        // Cell 0 is selected; cell 4 is on the other row.
+        let redrawn = if selected_cells_change { 0 } else { 4 };
+        handed_off.frame.cells[redrawn].symbol = "X".into();
+        state.set_pane_surface(handed_off);
+
+        assert_eq!(state.selection.is_none(), selected_cells_change);
+        assert_eq!(
+            state
+                .copy_feedback
+                .as_ref()
+                .map(|feedback| feedback.message.as_str()),
+            selected_cells_change.then_some("selection changed · drag again")
+        );
+        let release =
+            state.handle_raw_events(vec![mouse(MouseEventKind::Up(MouseButton::Left), 2)]);
+        assert_eq!(release.actions.is_empty(), selected_cells_change);
+    }
+}
+
+#[test]
 fn attached_terminal_triple_click_line_drag_and_cancellation() {
     let mouse = |kind, column, row| {
         RawInputEvent::Mouse(MouseEvent {

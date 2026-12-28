@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "attach_geometry.rs"]
+mod attach_geometry_tests;
 mod event_fairness;
 mod native_graphics;
 #[path = "pane_move.rs"]

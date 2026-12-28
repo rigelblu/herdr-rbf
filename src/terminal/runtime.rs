@@ -359,12 +359,16 @@ impl TerminalRuntime {
         self.0.alternate_screen_active()
     }
 
-    pub fn cursor_state(
+    pub(crate) fn cursor_state_with_row_offset(
         &self,
         area: Rect,
         show_cursor: bool,
-    ) -> Option<crate::pane::TerminalCursorState> {
-        self.0.cursor_state(area, show_cursor)
+    ) -> (Option<crate::pane::TerminalCursorState>, u16) {
+        self.0.cursor_state_with_row_offset(area, show_cursor)
+    }
+
+    pub(crate) fn viewport_row_offset(&self, area_height: u16) -> u16 {
+        self.0.viewport_row_offset(area_height)
     }
 
     pub fn synchronized_output_active(&self) -> bool {
@@ -434,8 +438,16 @@ impl TerminalRuntime {
         self.0.extract_selection(selection)
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
-        self.0.render(frame, area, show_cursor);
+    /// Returns the row offset the pane was drawn with.
+    pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) -> u16 {
+        self.0.render(frame, area, show_cursor)
+    }
+
+    pub(crate) fn visible_hyperlinks_with_row_offset(
+        &self,
+        area: Rect,
+    ) -> crate::pane::viewport_anchor::ShiftedHyperlinks {
+        self.0.visible_hyperlinks_with_row_offset(area)
     }
 
     pub(crate) fn collect_dirty_patch_snapshot(
@@ -678,6 +690,14 @@ impl TerminalRuntime {
 
     pub(crate) fn test_process_pty_bytes(&self, bytes: &[u8]) -> Vec<Bytes> {
         self.0.test_process_pty_bytes(bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_render_hook(
+        &self,
+        hook: impl FnOnce(&mut crate::ghostty::Terminal) + Send + 'static,
+    ) {
+        self.0.test_set_render_hook(hook);
     }
 
     pub(crate) fn test_with_scrollback_bytes(

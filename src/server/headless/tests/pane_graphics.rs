@@ -324,6 +324,9 @@ async fn render_scale_profile_retained_graphics() {
                 }
                 let client = server.clients.get_mut(&1).unwrap();
                 client.mode = ClientConnectionMode::ClientShell;
+                // Keep all 15 split panes at or above MIN_PANE_ROWS (2) so the
+                // benchmark measures retained graphics rather than 1-row clamping.
+                client.terminal_size = (160, 60);
                 client.cell_size = crate::kitty_graphics::HostCellSize {
                     width_px: 10,
                     height_px: 20,
@@ -372,7 +375,7 @@ async fn render_scale_profile_retained_graphics() {
                 }
                 samples.sort_unstable();
                 println!(
-                    "retained={retained} 80x24 panes={count} image={image} median_us={:.3} p95_us={:.3}",
+                    "retained={retained} 160x60 panes={count} image={image} median_us={:.3} p95_us={:.3}",
                     samples[50].as_secs_f64() * 1e6,
                     samples[94].as_secs_f64() * 1e6
                 );

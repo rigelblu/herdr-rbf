@@ -115,23 +115,32 @@ pub(super) fn classify(codepoint: u32, wide: crate::ghostty::CellWide) -> ScanCe
 pub(super) fn append_inferred_links(
     render_state: &mut crate::ghostty::RenderState,
     area: Rect,
+    row_offset: u16,
     inferred: &[crate::ghostty::ViewportWebLink],
     links: &mut VisibleHyperlinks,
 ) -> Result<(), crate::ghostty::Error> {
     let mut spans = Vec::new();
     for (link, resolved) in inferred.iter().enumerate() {
         for region in &resolved.regions {
-            if region.row >= area.height || region.start_col >= area.width {
+            let Some(row) = region.row.checked_sub(row_offset) else {
+                continue;
+            };
+            if row >= area.height || region.start_col >= area.width {
                 continue;
             }
             let end = region.end_col.min(area.width - 1);
-            spans.push((region.row, region.start_col, end, link));
+            spans.push((row, region.start_col, end, link));
         }
     }
     spans.sort_unstable();
     let mut row_iterator = crate::ghostty::RowIterator::new()?;
     let mut row_cells = crate::ghostty::RowCells::new()?;
     let mut rows = render_state.populate_row_iterator(&mut row_iterator)?;
+    for _ in 0..row_offset {
+        if !rows.next() {
+            break;
+        }
+    }
     let mut next = 0;
     let mut y = 0u16;
     while next < spans.len() && rows.next() {

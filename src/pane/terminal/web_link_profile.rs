@@ -151,7 +151,9 @@ fn render_scale_profile_web_link_frame_path() {
                     let backend = ratatui::backend::TestBackend::new(COLS, ROWS);
                     let mut terminal = ratatui::Terminal::new(backend).unwrap();
                     terminal
-                        .draw(|frame| pane.render(frame, area, false))
+                        .draw(|frame| {
+                            pane.render(frame, area, false);
+                        })
                         .unwrap();
                     terminal.backend().buffer().clone()
                 })

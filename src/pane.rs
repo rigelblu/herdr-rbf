@@ -35,6 +35,7 @@ mod osc;
 mod reporting_agent_tests;
 mod state;
 mod terminal;
+pub(crate) mod viewport_anchor;
 mod xtgettcap;
 
 use self::agent_detection::{
@@ -3740,20 +3741,30 @@ impl PaneRuntime {
         self.terminal.alternate_screen_active()
     }
 
-    pub fn cursor_state(&self, area: Rect, show_cursor: bool) -> Option<TerminalCursorState> {
+    /// The cursor in `area`, with the row offset used to place it.
+    pub(crate) fn cursor_state_with_row_offset(
+        &self,
+        area: Rect,
+        show_cursor: bool,
+    ) -> (Option<TerminalCursorState>, u16) {
         if !show_cursor {
-            return None;
+            return (None, 0);
         }
-        let cursor = self.terminal.cursor_state()?;
-        if cursor.x >= area.width || cursor.y >= area.height {
-            return None;
-        }
-        Some(TerminalCursorState {
-            x: area.x + cursor.x,
-            y: area.y + cursor.y,
-            visible: cursor.visible,
-            shape: cursor.shape,
-        })
+        let (cursor, row_offset) = self.terminal.viewport_cursor_state(area.height);
+        let cursor = cursor.and_then(|cursor| {
+            let y = cursor.y.checked_sub(row_offset)?;
+            (cursor.x < area.width && y < area.height).then(|| TerminalCursorState {
+                x: area.x + cursor.x,
+                y: area.y + y,
+                visible: cursor.visible,
+                shape: cursor.shape,
+            })
+        });
+        (cursor, row_offset)
+    }
+
+    pub(crate) fn viewport_row_offset(&self, area_height: u16) -> u16 {
+        self.terminal.viewport_row_offset(area_height)
     }
 
     pub fn synchronized_output_active(&self) -> bool {
@@ -3829,8 +3840,9 @@ impl PaneRuntime {
         result
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
-        self.terminal.render(frame, area, show_cursor);
+    /// Returns the row offset the pane was drawn with.
+    pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) -> u16 {
+        self.terminal.render(frame, area, show_cursor)
     }
 
     pub(crate) fn collect_dirty_patch_snapshot(
@@ -3867,6 +3879,13 @@ impl PaneRuntime {
 
     pub fn visible_hyperlinks(&self, area: Rect) -> Vec<((u16, u16), String, std::sync::Arc<str>)> {
         self.terminal.visible_hyperlinks(area)
+    }
+
+    pub(crate) fn visible_hyperlinks_with_row_offset(
+        &self,
+        area: Rect,
+    ) -> viewport_anchor::ShiftedHyperlinks {
+        self.terminal.visible_hyperlinks_with_row_offset(area)
     }
 
     pub(crate) fn link_regions_at(
@@ -4278,6 +4297,16 @@ impl PaneRuntime {
         self.content_seq.fetch_add(1, Ordering::Release);
         self.compression.wake();
         result.terminal_responses
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_render_hook(
+        &self,
+        hook: impl FnOnce(&mut crate::ghostty::Terminal) + Send + 'static,
+    ) {
+        if let Ok(mut core) = self.terminal.ghostty.core.lock() {
+            core.render_hook = Some(Box::new(hook));
+        }
     }
 
     pub(crate) fn test_with_scrollback_bytes(

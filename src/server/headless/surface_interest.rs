@@ -92,7 +92,7 @@ impl HeadlessServer {
             } else {
                 self.sync_foreground_client_state();
             }
-            self.reapply_controlled_shell_tab_geometry(true);
+            self.reapply_shell_and_semantic_attach_geometry(true);
         }
         Some((changed || active, projection_revision))
     }

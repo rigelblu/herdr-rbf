@@ -1,9 +1,12 @@
 //! Virtual rendering helpers for headless client frame streaming.
 
+use std::collections::HashMap;
+
 use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
 use ratatui::layout::{Position, Rect, Size};
 
 use crate::app::state::AppState;
+use crate::pane::viewport_anchor::SurfaceRowOffsets;
 use crate::protocol::render_ansi::{BlitEncoder, EncodedBlit};
 use crate::protocol::{
     CursorState, FrameData, PaneSurfaceFrame, PaneSurfacePatch, RenderEncoding, ServerMessage,
@@ -21,6 +24,9 @@ pub(crate) enum ClientRenderState {
         surface_delta: bool,
         surface_scroll: bool,
         recompute_pending: bool,
+        /// Rows each pane in `last_surface` was shifted up by, keyed by public
+        /// pane id. Unshifted panes have no entry.
+        pane_row_offsets: HashMap<String, u16>,
     },
     /// Terminal-ANSI clients keep a terminal diff encoder and sequence number.
     TerminalAnsi {
@@ -40,6 +46,7 @@ impl ClientRenderState {
                 surface_delta: false,
                 surface_scroll: false,
                 recompute_pending: false,
+                pane_row_offsets: HashMap::new(),
             },
             RenderEncoding::TerminalAnsi => Self::TerminalAnsi {
                 blit_encoder: BlitEncoder::new(),
@@ -90,9 +97,34 @@ impl ClientRenderState {
         )
     }
 
+    pub(crate) fn pane_row_offsets(&self) -> HashMap<String, u16> {
+        match self {
+            Self::Semantic {
+                pane_row_offsets, ..
+            } => pane_row_offsets.clone(),
+            Self::TerminalAnsi { .. } => HashMap::new(),
+        }
+    }
+
+    pub(crate) fn pane_row_offset(&self, pane_id: &str) -> u16 {
+        match self {
+            Self::Semantic {
+                pane_row_offsets, ..
+            } => pane_row_offsets.get(pane_id).copied().unwrap_or(0),
+            Self::TerminalAnsi { .. } => 0,
+        }
+    }
+
     pub(crate) fn reset_baseline(&mut self) {
         match self {
-            Self::Semantic { last_surface, .. } => *last_surface = None,
+            Self::Semantic {
+                last_surface,
+                pane_row_offsets,
+                ..
+            } => {
+                *last_surface = None;
+                pane_row_offsets.clear();
+            }
             Self::TerminalAnsi {
                 blit_encoder,
                 repaint_pending,
@@ -106,7 +138,14 @@ impl ClientRenderState {
 
     pub(crate) fn request_repaint(&mut self) {
         match self {
-            Self::Semantic { last_surface, .. } => *last_surface = None,
+            Self::Semantic {
+                last_surface,
+                pane_row_offsets,
+                ..
+            } => {
+                *last_surface = None;
+                pane_row_offsets.clear();
+            }
             Self::TerminalAnsi {
                 repaint_pending, ..
             } => *repaint_pending = true,
@@ -165,13 +204,14 @@ impl ClientRenderState {
         &mut self,
         surface: PaneSurfaceFrame,
     ) -> Option<PreparedRender> {
-        self.prepare_pane_surface_with_file(surface, false)
+        self.prepare_pane_surface_with_file(surface, false, HashMap::new())
     }
 
     pub(crate) fn prepare_pane_surface_with_file(
         &mut self,
         mut surface: PaneSurfaceFrame,
         has_file_upload: bool,
+        next_row_offsets: HashMap<String, u16>,
     ) -> Option<PreparedRender> {
         let Self::Semantic {
             last_surface,
@@ -179,6 +219,7 @@ impl ClientRenderState {
             surface_reuse,
             surface_delta,
             recompute_pending,
+            pane_row_offsets,
             ..
         } = self
         else {
@@ -187,6 +228,7 @@ impl ClientRenderState {
         if !has_file_upload
             && !*recompute_pending
             && surface.graphics.assets.is_empty()
+            && *pane_row_offsets == next_row_offsets
             && last_surface.as_deref().is_some_and(|last| {
                 last.projection_revision == surface.projection_revision
                     && last.frame == surface.frame
@@ -238,6 +280,7 @@ impl ClientRenderState {
             message: delta.or(reused).unwrap_or(message),
             committed_surface: Box::new(committed_surface),
             queued_graphics_assets,
+            pane_row_offsets: next_row_offsets,
         })
     }
 
@@ -288,12 +331,16 @@ impl ClientRenderState {
                     last_surface,
                     surface_revision,
                     recompute_pending,
+                    pane_row_offsets,
                     ..
                 },
                 PreparedRender::Semantic {
-                    committed_surface, ..
+                    committed_surface,
+                    pane_row_offsets: sent_row_offsets,
+                    ..
                 },
             ) => {
+                *pane_row_offsets = sent_row_offsets;
                 *surface_revision = committed_surface.surface_revision;
                 *last_surface = Some(committed_surface);
                 *recompute_pending = false;
@@ -378,6 +425,7 @@ pub(crate) enum PreparedRender {
         message: ServerMessage,
         committed_surface: Box<PaneSurfaceFrame>,
         queued_graphics_assets: Vec<SurfaceGraphicsAssetKey>,
+        pane_row_offsets: HashMap<String, u16>,
     },
     SemanticPatch {
         message: ServerMessage,
@@ -541,6 +589,7 @@ pub(crate) type RenderedTabSurface = (
     Option<CursorState>,
     Vec<((u16, u16), String, std::sync::Arc<str>)>,
     crate::ui::TabSurfaceLayout,
+    SurfaceRowOffsets,
 );
 
 /// Renders only the active tab's pane surface at an origin-relative client viewport.
@@ -555,14 +604,20 @@ pub(crate) fn render_tab_surface_virtual(
         pane_infos: &layout.pane_infos,
         split_borders: &layout.split_borders,
     };
-    let cursor = crate::ui::tab_surface_cursor(app_state, terminal_runtimes, surface);
-    let hyperlinks = crate::ui::tab_surface_hyperlinks(app_state, terminal_runtimes, surface);
+    let mut cursor_offset = None;
+    let cursor =
+        crate::ui::tab_surface_cursor(app_state, terminal_runtimes, surface, &mut cursor_offset);
+    let mut link_offsets = Vec::new();
+    let hyperlinks =
+        crate::ui::tab_surface_hyperlinks(app_state, terminal_runtimes, surface, &mut link_offsets);
 
     let backend = CursorTrackingBackend::new(area.width, area.height);
     let mut terminal = ratatui::Terminal::new(backend).expect("TestBackend::new should never fail");
+    let mut drawn_offsets = Vec::new();
     terminal
         .draw(|frame| {
-            crate::ui::render_tab_surface(app_state, terminal_runtimes, surface, frame);
+            drawn_offsets =
+                crate::ui::render_tab_surface(app_state, terminal_runtimes, surface, frame);
         })
         .expect("render to TestBackend should never fail");
 
@@ -571,27 +626,40 @@ pub(crate) fn render_tab_surface_virtual(
         cursor,
         hyperlinks,
         layout,
+        SurfaceRowOffsets::new(drawn_offsets, cursor_offset, &link_offsets),
     )
 }
 
 /// Renders one server-owned terminal directly for `terminal attach` clients.
+/// Also returns the row offset it drew with, and the one the cursor pass used.
 pub(crate) fn render_terminal_virtual(
     runtime: &crate::terminal::TerminalRuntime,
     area: Rect,
-) -> (ratatui::buffer::Buffer, Option<CursorState>) {
+) -> (
+    ratatui::buffer::Buffer,
+    Option<CursorState>,
+    u16,
+    Option<u16>,
+) {
     let suppress_cursor = runtime.synchronized_output_active();
     let backend = CursorTrackingBackend::new(area.width, area.height);
     let mut terminal = ratatui::Terminal::new(backend).expect("TestBackend::new should never fail");
 
+    let mut drawn_offset = 0;
     terminal
         .draw(|frame| {
-            runtime.render(frame, area, true);
+            drawn_offset = runtime.render(frame, area, true);
         })
         .expect("render to TestBackend should never fail");
 
     let buffer = terminal.backend().buffer().clone();
+    let mut cursor_offset = None;
     let cursor = (!suppress_cursor)
-        .then(|| runtime.cursor_state(area, true))
+        .then(|| {
+            let (cursor, row_offset) = runtime.cursor_state_with_row_offset(area, true);
+            cursor_offset = Some(row_offset);
+            cursor
+        })
         .flatten()
         .map(|cursor| CursorState {
             x: cursor.x,
@@ -605,7 +673,7 @@ pub(crate) fn render_terminal_virtual(
                 .flatten()
         });
 
-    (buffer, cursor)
+    (buffer, cursor, drawn_offset, cursor_offset)
 }
 
 #[cfg(test)]
@@ -815,10 +883,10 @@ mod tests {
             state.commit_sent_frame(first);
             assert!(state.prepare_pane_surface(surface.clone()).is_none());
             let file = state
-                .prepare_pane_surface_with_file(surface.clone(), true)
+                .prepare_pane_surface_with_file(surface.clone(), true, HashMap::new())
                 .unwrap();
             let retry = state
-                .prepare_pane_surface_with_file(surface.clone(), true)
+                .prepare_pane_surface_with_file(surface.clone(), true, HashMap::new())
                 .unwrap();
             let config = bincode::config::standard();
             assert_eq!(

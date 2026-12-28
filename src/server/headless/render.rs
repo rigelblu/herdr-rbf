@@ -836,6 +836,8 @@ impl HeadlessServer {
                 }
             }
             let mut surface_parts = None;
+            let mut pane_row_offsets = HashMap::new();
+            let mut row_offset_mismatch = false;
             let frame = match mode {
                 ClientConnectionMode::ClientShell => {
                     let crate::server::client_shell::RenderedPaneSurface {
@@ -846,7 +848,11 @@ impl HeadlessServer {
                         graphics,
                         graphics_delivery: next_graphics_delivery,
                         graphics_sources,
+                        pane_row_offsets: drawn_row_offsets,
+                        row_offset_mismatch: mismatch,
                     } = shell_render.expect("active shell surface");
+                    pane_row_offsets = drawn_row_offsets;
+                    row_offset_mismatch = mismatch;
                     surface_parts = Some((
                         panes,
                         splits,
@@ -880,7 +886,7 @@ impl HeadlessServer {
                         continue;
                     }
                     let render_started = crate::render_prof::timer();
-                    let (buffer, cursor) =
+                    let (buffer, cursor, ..) =
                         crate::server::render_stream::render_terminal_virtual(runtime, area);
                     crate::render_prof::duration_since(
                         "full_render.render_terminal_virtual",
@@ -957,12 +963,17 @@ impl HeadlessServer {
                             graphics,
                         },
                         native_upload.is_some(),
+                        pane_row_offsets,
                     )
                 } else {
                     client.render_state.prepare_frame(frame)
                 };
             let Some(mut prepared) = prepared else {
                 client.clear_deferred_render();
+                if row_offset_mismatch {
+                    client.render_state.request_recompute();
+                    self.app.render_dirty.request_generic();
+                }
                 crate::render_prof::event("full_render.skip_identical");
                 continue;
             };
@@ -1083,6 +1094,11 @@ impl HeadlessServer {
                         client.defer_full_render();
                     } else {
                         client.clear_deferred_render();
+                    }
+                    // Request recompute after commit_sent_frame, which clears recompute_pending.
+                    if row_offset_mismatch {
+                        client.render_state.request_recompute();
+                        self.app.render_dirty.request_generic();
                     }
                     crate::render_prof::event("full_render.sent");
                 }

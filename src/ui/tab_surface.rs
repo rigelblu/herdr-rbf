@@ -3,6 +3,7 @@ use ratatui::{layout::Rect, Frame};
 use super::panes::{compute_pane_infos_for_tab, render_panes, resize_tab_panes};
 use crate::app::AppState;
 use crate::layout::{PaneInfo, SplitBorder};
+use crate::pane::viewport_anchor::PaneRowOffsets;
 use crate::protocol::CursorState;
 use crate::terminal::TerminalRuntimeRegistry;
 
@@ -121,7 +122,7 @@ pub(crate) fn render_tab_surface(
     terminal_runtimes: &TerminalRuntimeRegistry,
     surface: TabSurfaceView<'_>,
     frame: &mut Frame,
-) {
+) -> PaneRowOffsets {
     render_panes(
         app,
         terminal_runtimes,
@@ -129,13 +130,14 @@ pub(crate) fn render_tab_surface(
         surface.target,
         surface.pane_infos,
         surface.split_borders,
-    );
+    )
 }
 
 pub(crate) fn tab_surface_hyperlinks(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     surface: TabSurfaceView<'_>,
+    row_offsets: &mut PaneRowOffsets,
 ) -> Vec<((u16, u16), String, std::sync::Arc<str>)> {
     let Some(ws_idx) = surface.target.map(|target| target.workspace_index) else {
         return Vec::new();
@@ -148,7 +150,12 @@ pub(crate) fn tab_surface_hyperlinks(
     for info in surface.pane_infos {
         if let Some(runtime) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id)
         {
-            links.extend(runtime.visible_hyperlinks(info.inner_rect));
+            let (pane_links, row_offset) =
+                runtime.visible_hyperlinks_with_row_offset(info.inner_rect);
+            if row_offset > 0 {
+                row_offsets.push((info.id, row_offset));
+            }
+            links.extend(pane_links);
         }
     }
     links
@@ -158,6 +165,7 @@ pub(crate) fn tab_surface_cursor(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     surface: TabSurfaceView<'_>,
+    used_row_offset: &mut Option<(crate::layout::PaneId, u16)>,
 ) -> Option<CursorState> {
     let ws_idx = surface.target?.workspace_index;
     let info = surface.pane_infos.iter().find(|info| info.is_focused)?;
@@ -180,7 +188,9 @@ pub(crate) fn tab_surface_cursor(
             detected.is_some_and(|agent| app.cjk_ime_agents.contains(&agent))
         });
 
-    if let Some(cursor) = runtime.cursor_state(info.inner_rect, true) {
+    let (cursor, row_offset) = runtime.cursor_state_with_row_offset(info.inner_rect, true);
+    *used_row_offset = Some((info.id, row_offset));
+    if let Some(cursor) = cursor {
         let visible = if reveal {
             !scrolled_back
         } else {
@@ -264,7 +274,7 @@ mod tests {
             Terminal::new(TestBackend::new(full_area.width, full_area.height)).unwrap();
         terminal
             .draw(|frame| {
-                render_tab_surface(&app, &TerminalRuntimeRegistry::new(), surface_view, frame)
+                render_tab_surface(&app, &TerminalRuntimeRegistry::new(), surface_view, frame);
             })
             .unwrap();
 
@@ -279,10 +289,11 @@ mod tests {
         assert!(rendered.contains("RIGHT"), "surface: {rendered:?}");
         assert!(!rendered.contains("shell-workspace"));
 
-        let links = tab_surface_hyperlinks(&app, &TerminalRuntimeRegistry::new(), surface_view);
+        let runtimes = TerminalRuntimeRegistry::new();
+        let links = tab_surface_hyperlinks(&app, &runtimes, surface_view, &mut Vec::new());
         assert!(links
             .iter()
             .any(|(_, symbol, link)| { symbol == "L" && &**link == uri }));
-        assert!(tab_surface_cursor(&app, &TerminalRuntimeRegistry::new(), surface_view,).is_some());
+        assert!(tab_surface_cursor(&app, &runtimes, surface_view, &mut None).is_some());
     }
 }

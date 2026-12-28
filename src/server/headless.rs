@@ -74,6 +74,7 @@ use crate::server::socket_paths::{
 };
 use crate::server::terminal_attach::paste_payload_for_runtime;
 
+mod attach_geometry;
 mod bootstrap;
 mod client_views;
 mod endpoint_requests;
@@ -1039,17 +1040,17 @@ impl HeadlessServer {
 
     fn remove_client_and_resize_if_needed(&mut self, client_id: u64) {
         let restore_shell_controller = self.clients.get(&client_id).and_then(|client| {
-            let ClientConnectionMode::TerminalAttach { terminal_id } = &client.mode else {
-                return None;
+            let terminal_id = match &client.mode {
+                ClientConnectionMode::TerminalAttach { terminal_id } => terminal_id,
+                _ => client.attached_terminal_id()?,
             };
             self.shell_geometry_controller_for_terminal(terminal_id)
         });
         self.remove_client(client_id);
         if let Some((controller_id, target)) = restore_shell_controller {
             self.restore_shell_tab_geometry(controller_id, target);
-        } else {
-            self.resize_tabs_for_only_shell_client(true);
         }
+        self.reapply_shell_and_semantic_attach_geometry(true);
     }
 
     /// Accepts pending client connections from the non-blocking listener.
@@ -2346,11 +2347,13 @@ impl HeadlessServer {
                 if !matches!(client.mode, ClientConnectionMode::ClientShell) {
                     return false;
                 }
+                let size_changed = client.terminal_size != (surface_cols, surface_rows);
                 client.terminal_size = (surface_cols, surface_rows);
                 let observed = crate::kitty_graphics::HostCellSize {
                     width_px: cell_width_px,
                     height_px: cell_height_px,
                 };
+                let cell_size_changed = observed.is_known() && client.cell_size != observed;
                 if observed.is_known() {
                     client.cell_size = observed;
                 }
@@ -2358,22 +2361,27 @@ impl HeadlessServer {
                 if !client.shell_surface_active {
                     return false;
                 }
-                let attached_terminal_id = client.attached_terminal_id().map(str::to_owned);
-                let cell_size = client.cell_size;
+                let attached = client.attached_terminal_id().is_some();
                 client.request_repaint();
-                self.promote_client_to_foreground(client_id);
-                if let Some(terminal_id) = attached_terminal_id {
-                    if let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) {
-                        runtime.resize(
-                            surface_rows,
-                            surface_cols,
-                            cell_size.width_px,
-                            cell_size.height_px,
-                        );
+                if attached {
+                    if size_changed {
+                        self.promote_client_to_foreground(client_id);
+                        self.reclaim_semantic_attach_geometry(client_id);
+                    } else if cell_size_changed {
+                        self.sync_locked_semantic_attach_cell_size(client_id);
                     }
                     return true;
                 }
-                self.resize_shell_tab_if_controller(client_id, true);
+                self.promote_client_to_foreground(client_id);
+                if size_changed
+                    && self
+                        .shell_target_for_client(client_id)
+                        .is_some_and(|target| self.tab_has_semantic_attach_lock(target))
+                {
+                    self.claim_shell_tab_geometry(client_id, true);
+                } else {
+                    self.resize_shell_tab_if_controller(client_id, true);
+                }
                 true
             }
             ServerEvent::ClientShellHostTheme { client_id, update } => {
@@ -2419,7 +2427,11 @@ impl HeadlessServer {
                 }
                 if focused {
                     self.promote_client_to_foreground(client_id);
-                    self.claim_shell_tab_geometry(client_id, false);
+                    if self.attached_shell_target(client_id).is_some() {
+                        self.reclaim_semantic_attach_geometry(client_id);
+                    } else {
+                        self.claim_shell_tab_geometry(client_id, false);
+                    }
                     if !another_focused_viewer {
                         if let Some(target) = self.shell_focus_target(client_id) {
                             self.send_shell_focus_target(
@@ -2542,14 +2554,21 @@ impl HeadlessServer {
                     return runtime.scroll_metrics() != scroll_before;
                 }
                 let interaction = client_pane_input_has_interaction(&events);
-                if let Some(client) = self.clients.get_mut(&client_id) {
-                    client
-                        .track_shell_input(ClientShellInputTarget::Pane(pane_id.clone()), &events);
-                }
+                // Read before a claim, which may drop the client's baseline.
+                let shown_rows = self.clients.get(&client_id).and_then(|client| {
+                    let row_offset = client.render_state.pane_row_offset(&pane_id);
+                    let surface = client.render_state.last_pane_surface()?;
+                    let pane = surface.panes.iter().find(|pane| pane.pane_id == pane_id)?;
+                    (row_offset > 0).then_some((row_offset, pane.inner_rect.height))
+                });
                 let foreground_changed =
                     interaction && self.promote_client_to_foreground(client_id);
-                let geometry_changed =
-                    interaction && self.claim_shell_tab_geometry(client_id, false);
+                let geometry_changed = interaction
+                    && if self.attached_shell_target(client_id).is_some() {
+                        self.reclaim_semantic_attach_geometry(client_id)
+                    } else {
+                        self.claim_shell_tab_geometry(client_id, false)
+                    };
                 let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
                     &self.app.terminal_runtimes,
                     workspace_index,
@@ -2557,6 +2576,16 @@ impl HeadlessServer {
                 ) else {
                     return foreground_changed | geometry_changed;
                 };
+                // Only a pane that stayed taller than the viewer is still shifted.
+                if let Some((row_offset, viewer_rows)) = shown_rows {
+                    if runtime.current_size().0 > viewer_rows {
+                        crate::pane::viewport_anchor::shift_mouse_rows(&mut events, row_offset);
+                    }
+                }
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client
+                        .track_shell_input(ClientShellInputTarget::Pane(pane_id.clone()), &events);
+                }
                 let scroll_before = runtime.scroll_metrics();
                 let mut keyboard_forwarded = false;
                 let input_result = apply_client_terminal_input_events(
@@ -2744,6 +2773,7 @@ impl HeadlessServer {
                         &focused_tabs_before,
                         &focused_tabs_after,
                     );
+                    self.reapply_shell_and_semantic_attach_geometry(false);
                 }
                 self.send_to_client(
                     client_id,
