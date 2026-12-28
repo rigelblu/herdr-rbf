@@ -212,9 +212,15 @@ pub(crate) struct GhosttyPaneTerminal {
     pending_pty_responses: Arc<Mutex<Vec<Bytes>>>,
 }
 
+#[cfg(test)]
+pub(crate) type TestRenderHook = Box<dyn FnOnce(&mut crate::ghostty::Terminal) + Send>;
+
 pub(crate) struct GhosttyPaneCore {
     #[cfg(test)]
     pub dirty_collection_hook: Option<Box<dyn FnOnce() + Send>>,
+    /// Runs at the start of render_with_row_offset, before cells are drawn.
+    #[cfg(test)]
+    pub render_hook: Option<TestRenderHook>,
     pub terminal: crate::ghostty::Terminal,
     synchronized_output_epoch: u64,
     #[cfg(windows)]
@@ -596,10 +602,6 @@ impl PaneTerminal {
         self.ghostty.screen_text_snapshot()
     }
 
-    pub fn cursor_state(&self) -> Option<TerminalCursorState> {
-        self.ghostty.cursor_state()
-    }
-
     pub fn synchronized_output_active(&self) -> bool {
         self.ghostty.synchronized_output_active()
     }
@@ -661,8 +663,28 @@ impl PaneTerminal {
         self.ghostty.extract_selection(selection)
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
-        self.ghostty.render(frame, area, show_cursor);
+    /// Returns the row offset the pane was drawn with.
+    pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) -> u16 {
+        self.ghostty
+            .render_with_row_offset(frame, area, show_cursor)
+    }
+
+    pub(crate) fn viewport_row_offset(&self, area_height: u16) -> u16 {
+        self.ghostty.viewport_row_offset(area_height)
+    }
+
+    pub(crate) fn viewport_cursor_state(
+        &self,
+        area_height: u16,
+    ) -> (Option<TerminalCursorState>, u16) {
+        self.ghostty.viewport_cursor_state(area_height)
+    }
+
+    pub(crate) fn visible_hyperlinks_with_row_offset(
+        &self,
+        area: Rect,
+    ) -> crate::pane::viewport_anchor::ShiftedHyperlinks {
+        self.ghostty.visible_hyperlinks_with_row_offset(area)
     }
 
     pub fn collect_dirty_patch(
@@ -1301,6 +1323,8 @@ impl GhosttyPaneTerminal {
             core: Mutex::new(GhosttyPaneCore {
                 #[cfg(test)]
                 dirty_collection_hook: None,
+                #[cfg(test)]
+                render_hook: None,
                 terminal,
                 synchronized_output_epoch: 0,
                 #[cfg(windows)]
@@ -2150,6 +2174,7 @@ impl GhosttyPaneTerminal {
         })
     }
 
+    #[cfg(test)]
     pub fn cursor_state(&self) -> Option<TerminalCursorState> {
         let mut core = self.core.lock().ok()?;
         let current = current_cursor_state(&mut core);
@@ -2464,10 +2489,51 @@ impl GhosttyPaneTerminal {
     }
 
     pub fn visible_hyperlinks(&self, area: Rect) -> Vec<((u16, u16), String, std::sync::Arc<str>)> {
+        self.visible_hyperlinks_with_row_offset(area).0
+    }
+
+    pub(crate) fn visible_hyperlinks_with_row_offset(
+        &self,
+        area: Rect,
+    ) -> crate::pane::viewport_anchor::ShiftedHyperlinks {
         self.core
             .lock()
             .ok()
-            .and_then(|mut core| ghostty_visible_hyperlinks(&mut core, area).ok())
+            .map(|mut core| {
+                if core
+                    .terminal
+                    .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+                    .unwrap_or(false)
+                {
+                    return (Vec::new(), 0);
+                }
+                let row_offset = ghostty_viewport_row_offset(&mut core, area.height);
+                let links =
+                    ghostty_visible_hyperlinks(&mut core, area, row_offset).unwrap_or_default();
+                (links, row_offset)
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn viewport_row_offset(&self, area_height: u16) -> u16 {
+        self.core.lock().ok().map_or(0, |mut core| {
+            ghostty_viewport_row_offset(&mut core, area_height)
+        })
+    }
+
+    /// The cursor in PTY rows, with the row offset a viewer of this height uses.
+    pub(crate) fn viewport_cursor_state(
+        &self,
+        area_height: u16,
+    ) -> (Option<TerminalCursorState>, u16) {
+        self.core
+            .lock()
+            .ok()
+            .map(|mut core| {
+                let row_offset = ghostty_viewport_row_offset(&mut core, area_height);
+                let current = current_cursor_state(&mut core);
+                (effective_cursor_state(&mut core, current), row_offset)
+            })
             .unwrap_or_default()
     }
 
@@ -2505,17 +2571,33 @@ impl GhosttyPaneTerminal {
             .unwrap_or_else(|| vec![None; image_ids.len()])
     }
 
+    #[cfg(test)]
     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+        self.render_with_row_offset(frame, area, show_cursor);
+    }
+
+    /// Draws the pane and returns the row offset it drew with.
+    pub(crate) fn render_with_row_offset(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        show_cursor: bool,
+    ) -> u16 {
         let Ok(mut core) = self.core.lock() else {
-            return;
+            return 0;
         };
+        #[cfg(test)]
+        if let Some(hook) = core.render_hook.take() {
+            hook(&mut core.terminal);
+        }
         if core
             .terminal
             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
             .unwrap_or(false)
         {
-            return;
+            return 0;
         }
+        let row_offset = ghostty_viewport_row_offset(&mut core, area.height);
         let host_theme = core.host_terminal_theme;
         let initial_default_foreground = core.initial_default_foreground;
         let initial_default_background = core.initial_default_background;
@@ -2526,7 +2608,7 @@ impl GhosttyPaneTerminal {
             ..
         } = &mut *core;
         if render_state.update(terminal).is_err() {
-            return;
+            return row_offset;
         }
         let colors = render_state.colors().ok();
         let default_bg = colors
@@ -2542,18 +2624,23 @@ impl GhosttyPaneTerminal {
 
         let mut row_iterator = match crate::ghostty::RowIterator::new() {
             Ok(iterator) => iterator,
-            Err(_) => return,
+            Err(_) => return row_offset,
         };
         let mut row_cells = match crate::ghostty::RowCells::new() {
             Ok(cells) => cells,
-            Err(_) => return,
+            Err(_) => return row_offset,
         };
         {
             let buf = frame.buffer_mut();
             let mut rows = match render_state.populate_row_iterator(&mut row_iterator) {
                 Ok(rows) => rows,
-                Err(_) => return,
+                Err(_) => return row_offset,
             };
+            for _ in 0..row_offset {
+                if !rows.next() {
+                    break;
+                }
+            }
             let mut grapheme_bytes = Vec::new();
             let mut symbol_scratch = String::new();
             let mut y = 0u16;
@@ -2610,18 +2697,21 @@ impl GhosttyPaneTerminal {
             }
         }
 
-        ghostty_clear_render_dirty(render_state, area.height);
+        ghostty_clear_render_dirty(render_state, row_offset, area.height);
 
         let current_cursor = cursor_state_from_render_state(render_state, decscusr_tracker);
         if show_cursor {
             if let Some(cursor) =
                 effective_cursor_state(&mut core, current_cursor).filter(|cursor| cursor.visible)
             {
-                if cursor.x < area.width && cursor.y < area.height {
-                    frame.set_cursor_position((area.x + cursor.x, area.y + cursor.y));
+                if let Some(y) = cursor.y.checked_sub(row_offset) {
+                    if cursor.x < area.width && y < area.height {
+                        frame.set_cursor_position((area.x + cursor.x, area.y + y));
+                    }
                 }
             }
         }
+        row_offset
     }
 
     pub fn collect_dirty_patch(
@@ -2747,8 +2837,58 @@ fn cursor_state_from_render_state(
 
 type VisibleHyperlinks = Vec<((u16, u16), String, std::sync::Arc<str>)>;
 
-fn ghostty_clear_render_dirty(render_state: &mut crate::ghostty::RenderState, area_height: u16) {
-    if render_state.rows().is_ok_and(|rows| area_height >= rows) && render_state.clean().is_ok() {
+/// Rows to skip at the top so a viewer shorter than the pane sees the rows that
+/// matter. A viewer at least as tall as the pane costs one size read.
+fn ghostty_viewport_row_offset(core: &mut GhosttyPaneCore, area_height: u16) -> u16 {
+    let Ok(pty_rows) = core.terminal.rows() else {
+        return 0;
+    };
+    if area_height == 0 || pty_rows <= area_height {
+        return 0;
+    }
+    let current = current_cursor_state(core);
+    let cursor_y = effective_cursor_state(core, current)
+        .filter(|cursor| cursor.visible)
+        .map(|cursor| cursor.y);
+    let last_non_blank_row = ghostty_last_non_blank_row(&mut core.render_state).unwrap_or(None);
+    crate::pane::viewport_anchor::compute_viewport_row_offset(
+        pty_rows,
+        area_height,
+        last_non_blank_row,
+        cursor_y,
+    )
+}
+
+fn ghostty_last_non_blank_row(
+    render_state: &mut crate::ghostty::RenderState,
+) -> Result<Option<u16>, crate::ghostty::Error> {
+    let mut row_iterator = crate::ghostty::RowIterator::new()?;
+    let mut row_cells = crate::ghostty::RowCells::new()?;
+    let mut rows = render_state.populate_row_iterator(&mut row_iterator)?;
+    let mut last = None;
+    let mut y = 0u16;
+    while rows.next() {
+        let mut cells = rows.populate_cells(&mut row_cells)?;
+        while cells.next() {
+            if !cells.is_default_blank()? {
+                last = Some(y);
+                break;
+            }
+        }
+        y = y.saturating_add(1);
+    }
+    Ok(last)
+}
+
+fn ghostty_clear_render_dirty(
+    render_state: &mut crate::ghostty::RenderState,
+    row_offset: u16,
+    area_height: u16,
+) {
+    if row_offset == 0
+        && render_state.rows().is_ok_and(|rows| area_height >= rows)
+        && render_state.clean().is_ok()
+    {
         return;
     }
     let Ok(mut row_iterator) = crate::ghostty::RowIterator::new() else {
@@ -2758,8 +2898,10 @@ fn ghostty_clear_render_dirty(render_state: &mut crate::ghostty::RenderState, ar
         return;
     };
     let mut y = 0u16;
-    while y < area_height && rows.next() {
-        let _ = rows.clear_dirty();
+    while y < row_offset.saturating_add(area_height) && rows.next() {
+        if y >= row_offset {
+            let _ = rows.clear_dirty();
+        }
         y += 1;
     }
     let _ = render_state.set_dirty(crate::ghostty::Dirty::Clean);
@@ -2940,6 +3082,7 @@ fn ghostty_collect_dirty_patch(
 fn ghostty_visible_hyperlinks(
     core: &mut GhosttyPaneCore,
     area: Rect,
+    row_offset: u16,
 ) -> Result<VisibleHyperlinks, crate::ghostty::Error> {
     let GhosttyPaneCore {
         terminal,
@@ -2954,6 +3097,11 @@ fn ghostty_visible_hyperlinks(
         let mut row_cells = crate::ghostty::RowCells::new()?;
         let mut rows = render_state.populate_row_iterator(&mut row_iterator)?;
         let mut scanner = web_links::SchemeScanner::new();
+        for _ in 0..row_offset {
+            if !rows.next() {
+                break;
+            }
+        }
         let mut y = 0u16;
         while y < area.height && rows.next() {
             let continues_previous_row = rows.wrap_state()?.1;
@@ -2970,7 +3118,8 @@ fn ghostty_visible_hyperlinks(
                         _ => web_links::ScanCell::Opaque,
                     };
                     scanner.cell(x, y, kind);
-                    if let Some(uri) = terminal.viewport_hyperlink_uri(x, y.into())? {
+                    let row = u32::from(y) + u32::from(row_offset);
+                    if let Some(uri) = terminal.viewport_hyperlink_uri(x, row)? {
                         links.push((
                             (area.x + x, area.y + y),
                             ghostty_cell_symbol(&cells)?,
@@ -2995,7 +3144,7 @@ fn ghostty_visible_hyperlinks(
                     // the explicit links already collected.
                     match terminal.viewport_web_link(
                         seed_x,
-                        u32::from(seed_y),
+                        u32::from(seed_y) + u32::from(row_offset),
                         crate::web_url::url_byte_range,
                     ) {
                         Ok(Some(link)) => {
@@ -3012,7 +3161,7 @@ fn ghostty_visible_hyperlinks(
         }
     }
     if !inferred.is_empty() {
-        web_links::append_inferred_links(render_state, area, &inferred, &mut links)?;
+        web_links::append_inferred_links(render_state, area, row_offset, &inferred, &mut links)?;
     }
     Ok(links)
 }

@@ -312,6 +312,10 @@ pub(super) struct RenderedPaneSurface {
     pub(super) graphics: protocol::SurfaceGraphicsScene,
     pub(super) graphics_delivery: crate::kitty_graphics::surface::DeliveryCache,
     pub(super) graphics_sources: crate::kitty_graphics::surface::SourceFiles,
+    /// Rows each pane was drawn shifted up by, keyed by public pane id.
+    pub(super) pane_row_offsets: std::collections::HashMap<String, u16>,
+    /// The cursor or link pass saw another row offset than the cells.
+    pub(super) row_offset_mismatch: bool,
 }
 
 #[derive(Debug)]
@@ -336,8 +340,11 @@ pub(super) fn render_attached_terminal_surface(
         target_pane_id,
     )?;
     let content_revision_before = runtime.content_seq();
-    let (buffer, cursor) = crate::server::render_stream::render_terminal_virtual(runtime, area);
-    let hyperlinks = runtime.visible_hyperlinks(area);
+    let (buffer, cursor, drawn_offset, cursor_offset) =
+        crate::server::render_stream::render_terminal_virtual(runtime, area);
+    let (hyperlinks, link_offset) = runtime.visible_hyperlinks_with_row_offset(area);
+    let row_offset_mismatch =
+        link_offset != drawn_offset || cursor_offset.is_some_and(|used| used != drawn_offset);
     let content_revision_after = runtime.content_seq();
     let content_revision = if content_revision_before == content_revision_after
         && content_revision_after.is_multiple_of(2)
@@ -378,7 +385,13 @@ pub(super) fn render_attached_terminal_surface(
             graphics_delivery,
             client_id,
         );
+    let pane_row_offsets = (drawn_offset > 0)
+        .then(|| (pane_id.clone(), drawn_offset))
+        .into_iter()
+        .collect();
     Some(RenderedPaneSurface {
+        pane_row_offsets,
+        row_offset_mismatch,
         frame: FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &hyperlinks),
         panes: vec![protocol::PaneSurfacePane {
             pane_id,
@@ -459,13 +472,25 @@ pub(super) fn render_pane_surface(
     } else {
         None
     };
-    let (buffer, cursor, hyperlinks, layout) =
+    let (buffer, cursor, hyperlinks, layout, row_offsets) =
         crate::server::render_stream::render_tab_surface_virtual(
             &app.state,
             &app.terminal_runtimes,
             layout,
             area,
         );
+    let pane_row_offsets = target
+        .map(|target| {
+            row_offsets
+                .drawn
+                .iter()
+                .filter_map(|&(pane_id, row_offset)| {
+                    app.public_pane_id(target.workspace_index, pane_id)
+                        .map(|pane_id| (pane_id, row_offset))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let panes = target
         .map(|target| {
             let workspace_index = target.workspace_index;
@@ -609,6 +634,8 @@ pub(super) fn render_pane_surface(
         }
     }
     Ok(RenderedPaneSurface {
+        pane_row_offsets,
+        row_offset_mismatch: row_offsets.mismatch,
         frame: FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &hyperlinks),
         panes,
         splits,
@@ -633,7 +660,7 @@ fn render_popup_surface(
     };
     let runtime = app.terminal_runtimes.get(&popup.terminal_id)?;
     let content_area = Rect::new(0, 0, geometry.inner.width, geometry.inner.height);
-    let (buffer, cursor) =
+    let (buffer, cursor, ..) =
         crate::server::render_stream::render_terminal_virtual(runtime, content_area);
     let hyperlinks = runtime.visible_hyperlinks(content_area);
     let title = app

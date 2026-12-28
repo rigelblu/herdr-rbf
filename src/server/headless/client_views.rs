@@ -210,6 +210,7 @@ impl HeadlessServer {
             self.shell_location_focus_transitions(focus_before, &focused_tabs_before);
         self.app.accept_current_focus_with_api_events();
         self.send_shell_focus_transitions(&lost, &gained);
+        self.restore_unviewed_semantic_attach_geometry();
     }
 
     pub(super) fn focus_shell_client_on_tab(&mut self, client_id: u64, tab_id: &str) -> bool {
@@ -558,7 +559,7 @@ impl HeadlessServer {
         }
     }
 
-    fn finish_shell_tab_geometry_change(&mut self, start_pending_agent_resumes: bool) {
+    pub(super) fn finish_shell_tab_geometry_change(&mut self, start_pending_agent_resumes: bool) {
         for client in self.clients.values_mut() {
             client.request_recompute();
         }
@@ -663,7 +664,10 @@ impl HeadlessServer {
             return false;
         }
         let Some(client_id) = self.clients.iter().find_map(|(&client_id, client)| {
-            (client.is_active_shell_client() && client.writer.is_some()).then_some(client_id)
+            (client.is_active_shell_client()
+                && client.writer.is_some()
+                && client.attached_terminal_id().is_none())
+            .then_some(client_id)
         }) else {
             return false;
         };
@@ -677,6 +681,10 @@ impl HeadlessServer {
         let mut viewed_tabs = HashMap::<String, Vec<u64>>::new();
         for (&client_id, client) in &self.clients {
             if !client.is_active_shell_client() || client.writer.is_none() {
+                continue;
+            }
+            // An attached client sizes its one terminal through its lock.
+            if client.attached_terminal_id().is_some() {
                 continue;
             }
             let Some(tab_id) = self.shell_tab_id_for_client(client_id) else {
@@ -748,7 +756,12 @@ impl HeadlessServer {
         let Some(tab_id) = self.shell_tab_id_for_client(client_id) else {
             return false;
         };
-        if self.tab_geometry_controllers.insert(tab_id, client_id) == Some(client_id) {
+        let had_semantic_lock = self
+            .shell_target_for_client(client_id)
+            .is_some_and(|target| self.release_semantic_attach_locks_for_tab(target));
+        let controller_changed =
+            self.tab_geometry_controllers.insert(tab_id, client_id) != Some(client_id);
+        if !controller_changed && !had_semantic_lock {
             return false;
         }
         self.apply_shell_tab_geometry(client_id, start_pending_agent_resumes)
@@ -951,12 +964,60 @@ impl HeadlessServer {
         {
             self.reconcile_client_shell_locations();
         }
-        let geometry_changed =
+        let mut geometry_changed =
             method_claims_geometry && self.reapply_controlled_shell_tab_geometry(false);
+        if reconcile || target_changed {
+            geometry_changed |= self.restore_unviewed_semantic_attach_geometry();
+        }
         changed | geometry_changed
     }
 
+    /// Moves a request's rows out of the window its client was shown, and
+    /// returns where to move the response's rows back.
+    fn shift_client_request_rows(
+        &self,
+        client_id: u64,
+        msg: &mut api::ApiRequestMessage,
+    ) -> Option<ShiftedResponse> {
+        use crate::pane::viewport_anchor;
+
+        let render_state = &self.clients.get(&client_id)?.render_state;
+        let pane_id = viewport_anchor::request_row_pane_id(&msg.request.method)?;
+        let row_offset = render_state.pane_row_offset(pane_id);
+        if row_offset == 0 {
+            return None;
+        }
+        let area_height = render_state
+            .last_pane_surface()
+            .and_then(|surface| surface.panes.iter().find(|pane| pane.pane_id == pane_id))
+            .map_or(u16::MAX, |pane| pane.inner_rect.height);
+        viewport_anchor::shift_request_rows(&mut msg.request.method, row_offset);
+        if !viewport_anchor::response_has_rows(&msg.request.method) {
+            return None;
+        }
+        let (proxy_tx, response) = std::sync::mpsc::channel();
+        Some(ShiftedResponse {
+            respond_to: std::mem::replace(&mut msg.respond_to, proxy_tx),
+            response,
+            row_offset,
+            area_height,
+        })
+    }
+
     pub(super) fn handle_client_shell_api_request(
+        &mut self,
+        client_id: u64,
+        mut msg: api::ApiRequestMessage,
+    ) -> bool {
+        let shifted = self.shift_client_request_rows(client_id, &mut msg);
+        let changed = self.dispatch_client_shell_api_request(client_id, msg);
+        if let Some(shifted) = shifted {
+            shifted.forward();
+        }
+        changed
+    }
+
+    fn dispatch_client_shell_api_request(
         &mut self,
         client_id: u64,
         msg: api::ApiRequestMessage,
@@ -995,20 +1056,53 @@ impl HeadlessServer {
                 &focused_tabs_after,
             );
         }
+        let tab_changed = focus_before.as_ref().map(|target| &target.tab_id)
+            != focus_after.as_ref().map(|target| &target.tab_id);
         if focus_before != focus_after {
             if let Some(target) = focus_after {
                 self.app
                     .emit_focus_api_events(target.workspace_index, target.pane_id);
             }
         }
-        let geometry_changed = method_claims_geometry
-            && if reconcile {
-                self.reapply_controlled_shell_tab_geometry(false)
-            } else {
-                self.claim_shell_tab_geometry(client_id, false)
-                    || self.resize_shell_tab_if_controller(client_id, false)
-            };
+        let geometry_changed = if method_claims_geometry && reconcile {
+            let claimed = tab_changed && self.claim_shell_tab_geometry(client_id, false);
+            claimed | self.reapply_shell_and_semantic_attach_geometry(false)
+        } else {
+            let mut changed = method_claims_geometry
+                && (self.claim_shell_tab_geometry(client_id, false)
+                    || self.resize_shell_tab_if_controller(client_id, false));
+            if tab_changed {
+                changed |= self.reapply_shell_and_semantic_attach_geometry(false);
+            } else if reconcile {
+                changed |= self.restore_unviewed_semantic_attach_geometry();
+            }
+            changed
+        };
         changed | navigation_changed | geometry_changed
+    }
+}
+
+/// A response on its way back to a client shown a shifted window of a pane.
+struct ShiftedResponse {
+    respond_to: std::sync::mpsc::Sender<String>,
+    response: std::sync::mpsc::Receiver<String>,
+    row_offset: u16,
+    area_height: u16,
+}
+
+impl ShiftedResponse {
+    /// Row-carrying requests are answered while they're handled. Dropping
+    /// `respond_to` otherwise ends the request with an error, not a hang.
+    fn forward(self) {
+        if let Ok(response) = self.response.try_recv() {
+            let _ = self
+                .respond_to
+                .send(crate::pane::viewport_anchor::unshift_response_rows(
+                    response,
+                    self.row_offset,
+                    self.area_height,
+                ));
+        }
     }
 }
 

@@ -487,13 +487,14 @@ pub(super) fn render_panes(
     target: Option<super::tab_surface::TabSurfaceTarget>,
     pane_infos: &[PaneInfo],
     split_borders: &[crate::layout::SplitBorder],
-) {
+) -> crate::pane::viewport_anchor::PaneRowOffsets {
+    let mut row_offsets = Vec::new();
     let Some(target) = target else {
-        return;
+        return row_offsets;
     };
     let ws_idx = target.workspace_index;
     let Some(ws) = app.workspaces.get(ws_idx) else {
-        return;
+        return row_offsets;
     };
 
     for info in pane_infos {
@@ -501,7 +502,10 @@ pub(super) fn render_panes(
             let show_cursor = info.is_focused
                 && !pane_is_scrolled_back(rt)
                 && app.pane_exposes_host_cursor(ws_idx, info.id);
-            rt.render(frame, info.inner_rect, show_cursor);
+            let row_offset = rt.render(frame, info.inner_rect, show_cursor);
+            if row_offset > 0 {
+                row_offsets.push((info.id, row_offset));
+            }
             render_pane_scrollbar(app, frame, info, rt);
         } else if let Some(reason) = ws
             .tabs
@@ -518,6 +522,7 @@ pub(super) fn render_panes(
     }
 
     render_pane_borders(app, ws, pane_infos, split_borders, frame);
+    row_offsets
 }
 
 pub(crate) fn popup_pane_rects(app: &AppState, area: Rect) -> Option<(Rect, Rect)> {
@@ -978,7 +983,7 @@ mod tests {
             false,
             Default::default(),
         );
-        let (buffer, cursor, _, _) =
+        let (buffer, cursor, ..) =
             crate::server::render_stream::render_tab_surface_virtual(&app, &runtimes, layout, area);
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
         assert!(text.contains("Saved directory is unavailable."));

@@ -246,22 +246,30 @@ fn retained_scrollbar_patch(
     Some(rows)
 }
 
+struct RowOffsetChanged;
+
 fn retained_cursor(
     app: &app::App,
     panes: &[protocol::PaneSurfacePane],
-) -> Option<protocol::CursorState> {
-    let pane = panes.iter().find(|pane| pane.focused)?;
-    let (workspace_index, pane_id) = app.parse_pane_id(&pane.pane_id)?;
+    render_state: &crate::server::render_stream::ClientRenderState,
+) -> Result<Option<protocol::CursorState>, RowOffsetChanged> {
+    let Some(pane) = panes.iter().find(|pane| pane.focused) else {
+        return Ok(None);
+    };
+    let Some((workspace_index, pane_id)) = app.parse_pane_id(&pane.pane_id) else {
+        return Ok(None);
+    };
     if !app.state.pane_exposes_host_cursor(workspace_index, pane_id) {
-        return None;
+        return Ok(None);
     }
-    let runtime = app.state.runtime_for_pane_in_workspace(
-        &app.terminal_runtimes,
-        workspace_index,
-        pane_id,
-    )?;
+    let Some(runtime) =
+        app.state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, workspace_index, pane_id)
+    else {
+        return Ok(None);
+    };
     if runtime.synchronized_output_active() {
-        return None;
+        return Ok(None);
     }
     let area = Rect::new(
         pane.inner_rect.x,
@@ -269,14 +277,16 @@ fn retained_cursor(
         pane.inner_rect.width,
         pane.inner_rect.height,
     );
-    runtime
-        .cursor_state(area, true)
-        .map(|cursor| protocol::CursorState {
-            x: cursor.x,
-            y: cursor.y,
-            visible: cursor.visible && !crate::ui::pane_is_scrolled_back(runtime),
-            shape: cursor.shape,
-        })
+    let (cursor, row_offset) = runtime.cursor_state_with_row_offset(area, true);
+    if row_offset != render_state.pane_row_offset(&pane.pane_id) {
+        return Err(RowOffsetChanged);
+    }
+    Ok(cursor.map(|cursor| protocol::CursorState {
+        x: cursor.x,
+        y: cursor.y,
+        visible: cursor.visible && !crate::ui::pane_is_scrolled_back(runtime),
+        shape: cursor.shape,
+    }))
 }
 
 struct RetainedRecipient<'a> {
@@ -286,6 +296,9 @@ struct RetainedRecipient<'a> {
 
 struct CollectedPanePatch {
     pane_id: String,
+    workspace_index: usize,
+    runtime_pane_id: crate::layout::PaneId,
+    pty_rows: u16,
     patch: crate::pane::TerminalDirtyPatch,
     content_revision: u64,
     scroll_metrics: Option<crate::pane::ScrollMetrics>,
@@ -436,6 +449,9 @@ impl HeadlessServer {
             ) else {
                 fallback!("runtime_missing");
             };
+            // A shorter viewer is shown rows below its own height.
+            let pty_rows = runtime.current_size().0;
+            let height = height.max(pty_rows);
             let Some(snapshot) = runtime.collect_dirty_patch_snapshot(width, height) else {
                 fallback!("terminal_snapshot");
             };
@@ -451,6 +467,9 @@ impl HeadlessServer {
             };
             collected.push(CollectedPanePatch {
                 pane_id: public_pane_id,
+                workspace_index,
+                runtime_pane_id: pane_id,
+                pty_rows,
                 patch,
                 content_revision: snapshot.content_revision,
                 scroll_metrics: snapshot.scroll_metrics,
@@ -465,6 +484,9 @@ impl HeadlessServer {
         for recipient in &recipients {
             let client_id = recipient.client_id;
             let surface = recipient.surface;
+            let Some(render_state) = self.clients.get(&client_id).map(|c| &c.render_state) else {
+                fallback!("client_missing");
+            };
             let mut panes = surface.panes.clone();
             let projection_revision = surface.projection_revision;
             let base_surface_revision = surface.surface_revision;
@@ -486,25 +508,32 @@ impl HeadlessServer {
                 if pane.alternate_screen_active != collected_pane.alternate_screen_active {
                     fallback!("alternate_screen_geometry");
                 }
-                if patch_intersects_hyperlinks(
-                    &surface.frame,
-                    pane.inner_rect,
+                let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
+                    &self.app.terminal_runtimes,
+                    collected_pane.workspace_index,
+                    collected_pane.runtime_pane_id,
+                ) else {
+                    fallback!("runtime_missing");
+                };
+                let row_offset = runtime.viewport_row_offset(pane.inner_rect.height);
+                if row_offset != render_state.pane_row_offset(&pane.pane_id) {
+                    fallback!("viewport_offset_changed");
+                }
+                let patch = crate::pane::viewport_anchor::project_dirty_patch(
                     &collected_pane.patch,
-                ) {
+                    row_offset,
+                    pane.inner_rect.height,
+                    collected_pane.pty_rows,
+                );
+                if patch_intersects_hyperlinks(&surface.frame, pane.inner_rect, &patch) {
                     fallback!("hyperlink");
                 }
-                if patch_may_change_web_links(
-                    &surface.frame,
-                    pane.inner_rect,
-                    &collected_pane.patch,
-                ) {
+                if patch_may_change_web_links(&surface.frame, pane.inner_rect, &patch) {
                     fallback!("web_link");
                 }
                 refresh_graphics |= collected_pane.graphics_may_have_placements;
                 let previous_pane = pane.clone();
-                let Some(rows) =
-                    changed_rows(&surface.frame, pane.inner_rect, &collected_pane.patch)
-                else {
+                let Some(rows) = changed_rows(&surface.frame, pane.inner_rect, &patch) else {
                     fallback!("invalid_patch");
                 };
                 patch_rows.extend(rows);
@@ -533,7 +562,9 @@ impl HeadlessServer {
                 changed_panes.push(pane.clone());
             }
 
-            let cursor = retained_cursor(&self.app, &panes);
+            let Ok(cursor) = retained_cursor(&self.app, &panes, render_state) else {
+                fallback!("viewport_offset_changed");
+            };
             let cursor_changed = cursor != surface.frame.cursor;
             let patch = protocol::PaneSurfacePatch {
                 boot_id: self.client_shell_boot_id.clone(),
@@ -621,10 +652,14 @@ impl HeadlessServer {
             // The published row patch cannot carry images. Reuse the retained text/layout
             // in a graphics-capable surface message rather than invoking the full renderer.
             let (prepared, graphics_delivery) = if let Some((surface, delivery, _)) = graphics {
+                // Same cells as the committed surface, so the same offsets.
+                let row_offsets = client.render_state.pane_row_offsets();
                 (
-                    client
-                        .render_state
-                        .prepare_pane_surface_with_file(surface, native_upload.is_some()),
+                    client.render_state.prepare_pane_surface_with_file(
+                        surface,
+                        native_upload.is_some(),
+                        row_offsets,
+                    ),
                     Some(delivery),
                 )
             } else {
