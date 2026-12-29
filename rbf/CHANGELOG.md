@@ -8,6 +8,12 @@ Flavour releases use the version in `rbf/RBF_VERSION`; upstream's release histor
 
 ---
 
+# 🔵⋯ v0.19.0 (2026-12-29)
+## 🟠⋯ Added for End Users
+- 2026-12-29 - feat (herdr-agent attach) | Paste an agent's session ID into the `herdr-agent attach` picker, or type 4 or more characters of it, to find that agent while it runs. If you press Enter before the list has loaded, it opens the agent once it's found, and it never opens one your text doesn't match. The picker and `herdr-agent ps` show the ID in a new last column, SESSION ID. The picker needs an fzf with `change-nth` (tested on 0.73.1) (#hrdr-54)
+
+---
+
 # 🔵⋯ v0.18.2 (2026-12-29)
 *Note: `v0.18.1` was claimed by `#hrdr-51` (PR #26, merged on `master` at `b873aa37`) but never cut in `rbf/RBF_VERSION` or `rbf/CHANGELOG.md`; both `#hrdr-51` and `#hrdr-53` are included in this build.*
 
