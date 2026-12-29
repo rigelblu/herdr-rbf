@@ -8,6 +8,15 @@ Flavour releases use the version in `rbf/RBF_VERSION`; upstream's release histor
 
 ---
 
+# 🔵⋯ v0.18.2 (2026-12-29)
+*Note: `v0.18.1` was claimed by `#hrdr-51` (PR #26, merged on `master` at `b873aa37`) but never cut in `rbf/RBF_VERSION` or `rbf/CHANGELOG.md`; both `#hrdr-51` and `#hrdr-53` are included in this build.*
+
+## 🟠⋯ Fixed for End Users
+- 2026-12-29 - fix | On my phone (Rex, Moshi), I see the full bottom prompt and wrapped lines of an agent pane even while it's open in cmux: phone views now resize the viewed tab on interaction (restoring cmux automatically when you switch tabs, disconnect, or return to cmux) and anchor passive shorter viewports to the last non-blank row clamped by the visible cursor (#hrdr-53)
+- 2026-12-24 - fix | An agy session's name now shows on its herdr tab, and renaming the session updates it. Needs agy 1.6.1 or later. An agy that was already running before v0.18.0 shows its name after you restart it (#hrdr-51)
+
+---
+
 # 🔵⋯ v0.18.0 (2026-12-23)
 ## 🟠⋯ Added for End Users
 - 2026-12-23 - feat | I can trust the status on each agent's tab, because Claude, Codex, agy and Pi now tell herdr themselves (upstream #6349). agy shows working while it writes, Pi shows it needs me when it asks something, and Claude shows working until its background job ends. An agent that was already running when you install keeps its old status until you restart it. Known gap, there before this release: a Claude tab showing the question form can still read idle (#hrdr-50)
