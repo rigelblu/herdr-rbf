@@ -506,7 +506,7 @@ pub(super) fn render_panes(
             if row_offset > 0 {
                 row_offsets.push((info.id, row_offset));
             }
-            render_pane_scrollbar(app, frame, info, rt);
+            render_pane_scrollbar(app, frame, info, rt, row_offset);
         } else if let Some(reason) = ws
             .tabs
             .get(target.tab_index)

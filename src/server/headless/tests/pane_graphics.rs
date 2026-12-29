@@ -324,8 +324,8 @@ async fn render_scale_profile_retained_graphics() {
                 }
                 let client = server.clients.get_mut(&1).unwrap();
                 client.mode = ClientConnectionMode::ClientShell;
-                // Keep all 15 split panes at or above MIN_PANE_ROWS (2) so the
-                // benchmark measures retained graphics rather than 1-row clamping.
+                // Keep every split pane at or above `MIN_PANE_ROWS` so the benchmark
+                // measures retained graphics, not clamped 1-row panes.
                 client.terminal_size = (160, 60);
                 client.cell_size = crate::kitty_graphics::HostCellSize {
                     width_px: 10,

@@ -213,7 +213,7 @@ pub(super) fn apply_client_pane_input_events(
     events: &[ClientPaneInputEvent],
 ) -> Result<bool, String> {
     let mut keyboard_forwarded = false;
-    apply_client_terminal_input_events(runtime, events, true, &mut keyboard_forwarded)?;
+    apply_client_terminal_input_events(runtime, events, true, u16::MAX, &mut keyboard_forwarded)?;
     Ok(keyboard_forwarded)
 }
 
@@ -222,7 +222,7 @@ pub(super) fn apply_client_popup_input_events(
     events: &[ClientPaneInputEvent],
 ) -> Result<bool, String> {
     let mut keyboard_forwarded = false;
-    apply_client_terminal_input_events(runtime, events, false, &mut keyboard_forwarded)?;
+    apply_client_terminal_input_events(runtime, events, false, u16::MAX, &mut keyboard_forwarded)?;
     Ok(keyboard_forwarded)
 }
 
@@ -230,6 +230,7 @@ pub(super) fn apply_client_terminal_input_events(
     runtime: &crate::terminal::TerminalRuntime,
     events: &[ClientPaneInputEvent],
     host_page_keys: bool,
+    viewer_rows: u16,
     keyboard_forwarded: &mut bool,
 ) -> Result<(), String> {
     for event in events {
@@ -312,7 +313,7 @@ pub(super) fn apply_client_terminal_input_events(
                     match key_event.kind {
                         KeyEventKind::Release => continue,
                         KeyEventKind::Press | KeyEventKind::Repeat => {
-                            let lines = runtime.current_size().0.max(1) as usize;
+                            let lines = runtime.current_size().0.min(viewer_rows).max(1) as usize;
                             if key_event.code == KeyCode::PageUp {
                                 runtime.scroll_up(lines);
                             } else {

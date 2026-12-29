@@ -24,8 +24,6 @@ pub(crate) enum ClientRenderState {
         surface_delta: bool,
         surface_scroll: bool,
         recompute_pending: bool,
-        /// Rows each pane in `last_surface` was shifted up by, keyed by public
-        /// pane id. Unshifted panes have no entry.
         pane_row_offsets: HashMap<String, u16>,
     },
     /// Terminal-ANSI clients keep a terminal diff encoder and sequence number.

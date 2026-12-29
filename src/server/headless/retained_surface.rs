@@ -13,19 +13,33 @@ fn patch_intersects_hyperlinks(
     if frame.hyperlinks.is_empty() || !rect_fits_frame(area, frame) {
         return false;
     }
-    let width = usize::from(frame.width);
     patch
         .rows
         .iter()
         .filter(|(local_y, _)| *local_y < area.height)
-        .any(|(local_y, _)| {
-            let start = usize::from(area.y + *local_y) * width + usize::from(area.x);
-            let end = start + usize::from(area.width);
-            end > frame.cells.len()
-                || frame.cells[start..end]
-                    .iter()
-                    .any(|cell| cell.hyperlink.is_some())
-        })
+        .any(|(local_y, _)| row_holds_hyperlink(frame, area, *local_y))
+}
+
+fn row_holds_hyperlink(frame: &FrameData, area: protocol::SurfaceRect, local_y: u16) -> bool {
+    let start = usize::from(area.y + local_y) * usize::from(frame.width) + usize::from(area.x);
+    let end = start + usize::from(area.width);
+    end > frame.cells.len()
+        || frame.cells[start..end]
+            .iter()
+            .any(|cell| cell.hyperlink.is_some())
+}
+
+/// The edge flags cover the text as it is now; a link already shown on the edge
+/// row may have lost its hidden part.
+fn hidden_rows_may_change_links(
+    frame: &FrameData,
+    area: protocol::SurfaceRect,
+    (above_changed, below_changed): (bool, bool),
+    (top_edge_may_link, bottom_edge_may_link): (bool, bool),
+) -> bool {
+    let last_row = area.height.saturating_sub(1);
+    (above_changed && (top_edge_may_link || row_holds_hyperlink(frame, area, 0)))
+        || (below_changed && (bottom_edge_may_link || row_holds_hyperlink(frame, area, last_row)))
 }
 
 /// Whether a patch could add, change, or remove an inferred web link.
@@ -508,23 +522,44 @@ impl HeadlessServer {
                 if pane.alternate_screen_active != collected_pane.alternate_screen_active {
                     fallback!("alternate_screen_geometry");
                 }
-                let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
-                    &self.app.terminal_runtimes,
-                    collected_pane.workspace_index,
-                    collected_pane.runtime_pane_id,
-                ) else {
-                    fallback!("runtime_missing");
+                let taller_runtime = if collected_pane.pty_rows > pane.inner_rect.height {
+                    let Some(runtime) = self.app.state.runtime_for_pane_in_workspace(
+                        &self.app.terminal_runtimes,
+                        collected_pane.workspace_index,
+                        collected_pane.runtime_pane_id,
+                    ) else {
+                        fallback!("runtime_missing");
+                    };
+                    Some(runtime)
+                } else {
+                    None
                 };
-                let row_offset = runtime.viewport_row_offset(pane.inner_rect.height);
+                let row_offset = taller_runtime.map_or(0, |runtime| {
+                    runtime.viewport_row_offset(pane.inner_rect.height)
+                });
                 if row_offset != render_state.pane_row_offset(&pane.pane_id) {
                     fallback!("viewport_offset_changed");
                 }
-                let patch = crate::pane::viewport_anchor::project_dirty_patch(
-                    &collected_pane.patch,
-                    row_offset,
-                    pane.inner_rect.height,
-                    collected_pane.pty_rows,
-                );
+                let mut patch = std::borrow::Cow::Borrowed(&collected_pane.patch);
+                if let Some(runtime) = taller_runtime.filter(|_| !patch.rows.is_empty()) {
+                    use crate::pane::viewport_anchor::{changes_hidden_rows, project_dirty_patch};
+                    let viewer_rows = pane.inner_rect.height;
+                    let edges_may_link = runtime.window_edges_may_link(row_offset, viewer_rows);
+                    if hidden_rows_may_change_links(
+                        &surface.frame,
+                        pane.inner_rect,
+                        changes_hidden_rows(&patch, row_offset, viewer_rows),
+                        edges_may_link,
+                    ) {
+                        fallback!("web_link");
+                    }
+                    patch = std::borrow::Cow::Owned(project_dirty_patch(
+                        &patch,
+                        row_offset,
+                        viewer_rows,
+                        edges_may_link,
+                    ));
+                }
                 if patch_intersects_hyperlinks(&surface.frame, pane.inner_rect, &patch) {
                     fallback!("hyperlink");
                 }
@@ -537,12 +572,18 @@ impl HeadlessServer {
                     fallback!("invalid_patch");
                 };
                 patch_rows.extend(rows);
+                let scroll_metrics = collected_pane
+                    .scroll_metrics
+                    .map(|metrics| metrics.for_viewer(pane.inner_rect.height, row_offset));
+                let can_scroll = collected_pane
+                    .scroll_metrics
+                    .is_some_and(|metrics| metrics.max_offset_from_bottom > 0);
                 let Some(scrollbar_rows) = retained_scrollbar_patch(
                     &self.app,
                     &surface.frame,
                     pane,
                     collected_pane.alternate_screen_active,
-                    collected_pane.scroll_metrics,
+                    scroll_metrics.filter(|_| can_scroll),
                 ) else {
                     fallback!("scrollbar_patch");
                 };
@@ -551,12 +592,10 @@ impl HeadlessServer {
                 pane.mouse_reporting = collected_pane.mouse_reporting;
                 pane.sgr_pixel_mouse = collected_pane.sgr_pixel_mouse;
                 pane.alternate_screen_active = collected_pane.alternate_screen_active;
-                pane.scroll = collected_pane.scroll_metrics.map(|metrics| {
-                    protocol::PaneSurfaceScrollMetrics {
-                        offset_from_bottom: metrics.offset_from_bottom as u64,
-                        max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
-                        viewport_rows: metrics.viewport_rows as u64,
-                    }
+                pane.scroll = scroll_metrics.map(|metrics| protocol::PaneSurfaceScrollMetrics {
+                    offset_from_bottom: metrics.offset_from_bottom as u64,
+                    max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
+                    viewport_rows: metrics.viewport_rows as u64,
                 });
                 metadata_changed |= *pane != previous_pane;
                 changed_panes.push(pane.clone());
@@ -581,11 +620,23 @@ impl HeadlessServer {
                     fallback!("graphics_target");
                 };
                 let client = &self.clients[&client_id];
+                let row_offsets = panes
+                    .iter()
+                    .filter_map(|pane| {
+                        let row_offset = render_state.pane_row_offset(&pane.pane_id);
+                        if row_offset == 0 {
+                            return None;
+                        }
+                        let (_, pane_id) = self.app.parse_pane_id(&pane.pane_id)?;
+                        Some((pane_id, row_offset))
+                    })
+                    .collect::<Vec<_>>();
                 let Some((graphics, delivery, sources)) =
                     crate::server::client_shell_graphics::collect_retained(
                         &self.app,
                         &panes,
                         target,
+                        &row_offsets,
                         client.cell_size,
                         &client.shell_graphics_delivery,
                         client_id,

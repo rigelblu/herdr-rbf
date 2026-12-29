@@ -1,13 +1,16 @@
 //! herdr-rbf: what a viewer shorter than a pane's PTY sees.
 //!
 //! The viewer gets the rows ending at the last non-blank row, pulled up as far
-//! as needed to keep a visible cursor. Everything the viewer sends back or is
-//! sent in row numbers shifts by the same `row_offset`.
+//! as needed to keep a visible cursor. While the PTY is scrolled back it gets the
+//! last rows of the PTY's view. A viewer that can't take the pane's size can't
+//! reach the oldest rows: the PTY stops with them hidden above the window.
+//!
+//! The scroll numbers a viewer is sent describe its own window, so the buffer
+//! rows it works out from them are the pane's. Only screen rows shift by
+//! `row_offset`.
 
-use std::borrow::Cow;
-
-use super::TerminalDirtyPatch;
-use crate::api::schema::{Method, PaneSelectionReadParams, ResponseResult, SuccessResponse};
+use super::{ScrollMetrics, TerminalDirtyPatch};
+use crate::api::schema::{Method, PaneScrollInfo, ResponseResult, SuccessResponse};
 use crate::layout::PaneId;
 use crate::protocol::{ClientMousePosition, ClientPaneInputEvent};
 
@@ -17,10 +20,8 @@ pub(crate) type ShiftedHyperlinks = (Vec<((u16, u16), String, std::sync::Arc<str
 /// The non-zero row offsets of one pass over a surface, in pane order.
 pub(crate) type PaneRowOffsets = Vec<(PaneId, u16)>;
 
-/// The row offsets one full render used.
 #[derive(Default)]
 pub(crate) struct SurfaceRowOffsets {
-    /// What the pane cells were drawn with.
     pub drawn: PaneRowOffsets,
     /// The cursor or link pass saw another offset, so a redraw must follow.
     pub mismatch: bool,
@@ -32,19 +33,28 @@ impl SurfaceRowOffsets {
         cursor: Option<(PaneId, u16)>,
         links: &PaneRowOffsets,
     ) -> Self {
-        let cursor_differs = cursor.is_some_and(|(pane_id, used)| {
-            let drawn_offset = drawn
-                .iter()
-                .find(|(drawn_pane, _)| *drawn_pane == pane_id)
-                .map_or(0, |(_, offset)| *offset);
-            used != drawn_offset
-        });
-        let mismatch = cursor_differs || *links != drawn;
-        Self { drawn, mismatch }
+        let mut offsets = Self {
+            drawn,
+            mismatch: false,
+        };
+        let cursor_differs =
+            cursor.is_some_and(|(pane_id, used)| used != offsets.drawn_for(pane_id));
+        offsets.mismatch = cursor_differs || *links != offsets.drawn;
+        offsets
+    }
+
+    pub(crate) fn drawn_for(&self, pane_id: PaneId) -> u16 {
+        row_offset_for(&self.drawn, pane_id)
     }
 }
 
-/// Rows to skip at the top of a `pty_rows` screen shown in `area_height` rows.
+pub(crate) fn row_offset_for(row_offsets: &[(PaneId, u16)], pane_id: PaneId) -> u16 {
+    row_offsets
+        .iter()
+        .find(|(drawn_pane, _)| *drawn_pane == pane_id)
+        .map_or(0, |(_, offset)| *offset)
+}
+
 pub(crate) fn compute_viewport_row_offset(
     pty_rows: u16,
     area_height: u16,
@@ -64,17 +74,36 @@ pub(crate) fn compute_viewport_row_offset(
     offset.min(pty_rows.saturating_sub(area_height))
 }
 
-/// A dirty patch in PTY rows, seen through a window starting at `row_offset`.
+/// Doesn't look at the content: a blank line reaching the last row would move the
+/// window by zero or several rows, and leave a copy-mode cursor on the wrong one.
+pub(crate) fn scrolled_row_offset(pty_rows: u16, area_height: u16) -> u16 {
+    pty_rows.saturating_sub(area_height)
+}
+
+impl ScrollMetrics {
+    /// A pane's scroll numbers as its viewer needs them: `max - offset` plus a
+    /// screen row is the buffer row shown there.
+    pub(crate) fn for_viewer(self, viewer_rows: u16, row_offset: u16) -> Self {
+        let viewport_rows = usize::from(viewer_rows);
+        if self.viewport_rows <= viewport_rows {
+            return self;
+        }
+        Self {
+            offset_from_bottom: self.offset_from_bottom,
+            max_offset_from_bottom: self.max_offset_from_bottom + usize::from(row_offset),
+            viewport_rows,
+        }
+    }
+}
+
+/// `edges_may_link` replaces the patch's edge flags, which describe the screen's
+/// edges, with the window's.
 pub(crate) fn project_dirty_patch(
     patch: &TerminalDirtyPatch,
     row_offset: u16,
     area_height: u16,
-    pty_rows: u16,
-) -> Cow<'_, TerminalDirtyPatch> {
-    let hides_rows_below = row_offset.saturating_add(area_height) < pty_rows;
-    if row_offset == 0 && !hides_rows_below {
-        return Cow::Borrowed(patch);
-    }
+    edges_may_link: (bool, bool),
+) -> TerminalDirtyPatch {
     let rows = patch
         .rows
         .iter()
@@ -83,68 +112,50 @@ pub(crate) fn project_dirty_patch(
             (screen_row < area_height).then(|| (screen_row, cells.clone()))
         })
         .collect();
-    // A window edge inside the screen can cut a wrapped link, like a screen edge.
-    Cow::Owned(TerminalDirtyPatch {
+    TerminalDirtyPatch {
         rows,
-        top_edge_may_link: patch.top_edge_may_link || row_offset > 0,
-        bottom_edge_may_link: patch.bottom_edge_may_link || hides_rows_below,
-    })
+        top_edge_may_link: edges_may_link.0,
+        bottom_edge_may_link: edges_may_link.1,
+    }
 }
 
-/// The pane whose viewer-relative rows a client request carries.
-pub(crate) fn request_row_pane_id(method: &Method) -> Option<&str> {
+pub(crate) fn changes_hidden_rows(
+    patch: &TerminalDirtyPatch,
+    row_offset: u16,
+    area_height: u16,
+) -> (bool, bool) {
+    let window_end = row_offset.saturating_add(area_height);
+    let mut rows = patch.rows.iter().map(|(row, _)| *row);
+    let above = rows.clone().any(|row| row < row_offset);
+    let below = rows.any(|row| row >= window_end);
+    (above, below)
+}
+
+/// Add a method only if it is answered while it is handled, because the
+/// response is read once.
+pub(crate) fn request_window_pane_id(method: &Method) -> Option<&str> {
     match method {
-        Method::PaneSelectionRead(params) | Method::PaneSelectionReadJoined(params) => {
-            Some(&params.pane_id)
-        }
         Method::PaneLinkResolve(params) | Method::PaneLinkActivate(params) => Some(&params.pane_id),
-        Method::PaneCopyMotion(params) => Some(&params.pane_id),
-        Method::PaneCopySearch(params) => Some(&params.pane_id),
-        Method::CommandInvoke(params) => params
-            .selection
-            .as_ref()
-            .map(|selection| selection.pane_id.as_str()),
+        Method::PaneScroll(params) => Some(&params.pane_id),
         _ => None,
     }
 }
 
-/// Moves a request's rows from the viewer's window to the pane's screen.
-pub(crate) fn shift_request_rows(method: &mut Method, row_offset: u16) {
-    let wide = u32::from(row_offset);
-    let shift_selection = |params: &mut PaneSelectionReadParams| {
-        params.anchor.row = params.anchor.row.saturating_add(wide);
-        params.cursor.row = params.cursor.row.saturating_add(wide);
+/// `shown_rows` is the row offset and height the viewer was last shown. A pane
+/// that has shrunk to the viewer since then has no hidden rows to skip.
+///
+/// Call after `downgrade_ineligible_pixel_mouse` (`src/server/pane_input.rs`):
+/// only `Cell` positions shift, and a shifted viewer's pixel events become cells
+/// there.
+pub(crate) fn shift_mouse_rows(
+    events: &mut [ClientPaneInputEvent],
+    shown_rows: Option<(u16, u16)>,
+    pty_rows: u16,
+) {
+    let Some((row_offset, _)) = shown_rows.filter(|(_, viewer_rows)| pty_rows > *viewer_rows)
+    else {
+        return;
     };
-    match method {
-        Method::PaneSelectionRead(params) | Method::PaneSelectionReadJoined(params) => {
-            shift_selection(params);
-        }
-        Method::PaneLinkResolve(params) | Method::PaneLinkActivate(params) => {
-            params.viewport_row = params.viewport_row.saturating_add(row_offset);
-        }
-        Method::PaneCopyMotion(params) => {
-            params.cursor.row = params.cursor.row.saturating_add(wide);
-        }
-        Method::PaneCopySearch(params) => {
-            params.cursor.row = params.cursor.row.saturating_add(wide);
-            if let Some(previous) = params.previous.as_mut() {
-                previous.start.row = previous.start.row.saturating_add(wide);
-                previous.end.row = previous.end.row.saturating_add(wide);
-            }
-        }
-        Method::CommandInvoke(params) => {
-            if let Some(selection) = params.selection.as_mut() {
-                shift_selection(selection);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Moves cell mouse events from the viewer's window to the pane's screen.
-/// Relies on `downgrade_ineligible_pixel_mouse` in `src/server/headless.rs`
-/// having downgraded mismatched pixel events first.
-pub(crate) fn shift_mouse_rows(events: &mut [ClientPaneInputEvent], row_offset: u16) {
     for event in events {
         if let ClientPaneInputEvent::Mouse {
             position: ClientMousePosition::Cell { row, .. },
@@ -156,78 +167,25 @@ pub(crate) fn shift_mouse_rows(events: &mut [ClientPaneInputEvent], row_offset: 
     }
 }
 
-/// Whether the response to this request carries rows to shift back.
-pub(crate) fn response_has_rows(method: &Method) -> bool {
-    matches!(
-        method,
-        Method::PaneLinkResolve(_) | Method::PaneCopyMotion(_) | Method::PaneCopySearch(_)
-    )
-}
-
-/// Moves a response's rows back into the viewer's window. Anything that isn't a
-/// success response with rows comes back unchanged.
-pub(crate) fn unshift_response_rows(response: String, row_offset: u16, area_height: u16) -> String {
+/// `scroll` is asked for a pane's numbers only when the response carries some.
+pub(crate) fn shift_response(
+    response: String,
+    row_offset: u16,
+    viewer_rows: u16,
+    scroll: impl FnOnce(&str) -> Option<PaneScrollInfo>,
+) -> String {
     let Ok(mut success) = serde_json::from_str::<SuccessResponse>(&response) else {
         return response;
     };
-    let wide = u32::from(row_offset);
     match &mut success.result {
         ResponseResult::PaneLinkResolved { regions } => {
-            let window = row_offset..row_offset.saturating_add(area_height);
+            let window = row_offset..row_offset.saturating_add(viewer_rows);
             regions.retain(|region| window.contains(&region.row));
             for region in regions {
                 region.row -= row_offset;
             }
         }
-        ResponseResult::PaneCopyMotion { cursor, .. } => {
-            cursor.row = cursor.row.saturating_sub(wide);
-        }
-        ResponseResult::PaneCopySearch {
-            matches,
-            total,
-            current,
-            current_global,
-            ..
-        } => {
-            let untruncated = matches.len() as u64 == *total;
-            let dropped_before_current = current
-                .and_then(|index| usize::try_from(index).ok())
-                .map(|index| {
-                    matches
-                        .iter()
-                        .take(index)
-                        .filter(|earlier| earlier.start.row < wide)
-                        .count()
-                })
-                .unwrap_or(0);
-            let current_match = current.and_then(|index| {
-                let index = usize::try_from(index).ok()?;
-                let found = matches.get(index)?;
-                (found.start.row >= wide).then(|| {
-                    matches[..index]
-                        .iter()
-                        .filter(|earlier| earlier.start.row >= wide)
-                        .count()
-                })
-            });
-            let before_len = matches.len();
-            matches.retain(|found| found.start.row >= wide);
-            let dropped = before_len - matches.len();
-            if untruncated {
-                *total = total.saturating_sub(dropped as u64);
-            }
-            for found in matches {
-                found.start.row -= wide;
-                found.end.row = found.end.row.saturating_sub(wide);
-            }
-            *current = current_match.and_then(|index| u32::try_from(index).ok());
-            if current.is_none() {
-                *current_global = None;
-            } else if untruncated {
-                *current_global =
-                    current_global.map(|idx| idx.saturating_sub(dropped_before_current as u64));
-            }
-        }
+        ResponseResult::PaneInfo { pane } => pane.scroll = scroll(&pane.pane_id),
         _ => return response,
     }
     serde_json::to_string(&success).unwrap_or(response)
@@ -275,32 +233,27 @@ mod tests {
     }
 
     #[test]
-    fn project_dirty_patch_preserves_fast_path_and_edge_flags() {
-        use std::borrow::Cow;
+    fn project_dirty_patch_moves_rows_into_the_window_and_takes_its_edges() {
         let patch = crate::pane::TerminalDirtyPatch {
             rows: vec![(0, Vec::new()), (10, Vec::new()), (50, Vec::new())],
-            top_edge_may_link: false,
+            top_edge_may_link: true,
             bottom_edge_may_link: false,
         };
-        assert!(matches!(
-            super::project_dirty_patch(&patch, 0, 75, 75),
-            Cow::Borrowed(_)
-        ));
-        let top_window = super::project_dirty_patch(&patch, 0, 47, 75);
-        assert_eq!(top_window.rows.len(), 2);
-        assert!(!top_window.top_edge_may_link);
-        assert!(top_window.bottom_edge_may_link);
+        let window = super::project_dirty_patch(&patch, 5, 40, (false, true));
+        assert_eq!(window.rows, vec![(5, Vec::new())]);
+        assert!(!window.top_edge_may_link);
+        assert!(window.bottom_edge_may_link);
 
-        let bottom_window = super::project_dirty_patch(&patch, 28, 47, 75);
-        assert_eq!(
-            bottom_window
-                .rows
-                .iter()
-                .map(|(row, _)| *row)
-                .collect::<Vec<_>>(),
-            vec![22]
-        );
-        assert!(bottom_window.top_edge_may_link);
-        assert!(!bottom_window.bottom_edge_may_link);
+        for ((row_offset, area_height), hidden) in [
+            ((5, 40), (true, true)),
+            ((5, 46), (true, false)),
+            ((0, 50), (false, true)),
+            ((0, 51), (false, false)),
+        ] {
+            assert_eq!(
+                super::changes_hidden_rows(&patch, row_offset, area_height),
+                hidden
+            );
+        }
     }
 }

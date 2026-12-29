@@ -2522,6 +2522,13 @@ impl HeadlessServer {
                     runtime.current_size(),
                     runtime.pixel_size(),
                 );
+                // Read before a claim, which may drop the client's baseline.
+                let shown_rows = self.clients.get(&client_id).and_then(|client| {
+                    let row_offset = client.render_state.pane_row_offset(&pane_id);
+                    let surface = client.render_state.last_pane_surface()?;
+                    let pane = surface.panes.iter().find(|pane| pane.pane_id == pane_id)?;
+                    Some((row_offset, pane.inner_rect.height))
+                });
                 let popup_blocks_input = self.app.state.popup_pane.is_some()
                     && self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
                 if popup_blocks_input
@@ -2534,13 +2541,18 @@ impl HeadlessServer {
                     ) else {
                         return false;
                     };
-                    let releases = events
+                    let mut releases = events
                         .into_iter()
                         .filter(client_pane_input_releases_press)
                         .collect::<Vec<_>>();
                     if releases.is_empty() {
                         return false;
                     }
+                    crate::pane::viewport_anchor::shift_mouse_rows(
+                        &mut releases,
+                        shown_rows,
+                        runtime.current_size().0,
+                    );
                     if let Some(client) = self.clients.get_mut(&client_id) {
                         client.track_shell_input(
                             ClientShellInputTarget::Pane(pane_id.clone()),
@@ -2554,13 +2566,6 @@ impl HeadlessServer {
                     return runtime.scroll_metrics() != scroll_before;
                 }
                 let interaction = client_pane_input_has_interaction(&events);
-                // Read before a claim, which may drop the client's baseline.
-                let shown_rows = self.clients.get(&client_id).and_then(|client| {
-                    let row_offset = client.render_state.pane_row_offset(&pane_id);
-                    let surface = client.render_state.last_pane_surface()?;
-                    let pane = surface.panes.iter().find(|pane| pane.pane_id == pane_id)?;
-                    (row_offset > 0).then_some((row_offset, pane.inner_rect.height))
-                });
                 let foreground_changed =
                     interaction && self.promote_client_to_foreground(client_id);
                 let geometry_changed = interaction
@@ -2576,12 +2581,18 @@ impl HeadlessServer {
                 ) else {
                     return foreground_changed | geometry_changed;
                 };
-                // Only a pane that stayed taller than the viewer is still shifted.
-                if let Some((row_offset, viewer_rows)) = shown_rows {
-                    if runtime.current_size().0 > viewer_rows {
-                        crate::pane::viewport_anchor::shift_mouse_rows(&mut events, row_offset);
-                    }
-                }
+                crate::pane::viewport_anchor::shift_mouse_rows(
+                    &mut events,
+                    shown_rows,
+                    runtime.current_size().0,
+                );
+                let viewer_rows = match shown_rows {
+                    Some((_, viewer_rows)) => viewer_rows,
+                    None => self
+                        .clients
+                        .get(&client_id)
+                        .map_or(u16::MAX, |client| client.terminal_size.1),
+                };
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client
                         .track_shell_input(ClientShellInputTarget::Pane(pane_id.clone()), &events);
@@ -2592,6 +2603,7 @@ impl HeadlessServer {
                     runtime,
                     &events,
                     true,
+                    viewer_rows,
                     &mut keyboard_forwarded,
                 );
                 let scroll_changed = runtime.scroll_metrics() != scroll_before;
@@ -2681,6 +2693,7 @@ impl HeadlessServer {
                     runtime,
                     &events,
                     false,
+                    u16::MAX,
                     &mut keyboard_forwarded,
                 );
                 let scroll_changed = runtime.scroll_metrics() != scroll_before;
