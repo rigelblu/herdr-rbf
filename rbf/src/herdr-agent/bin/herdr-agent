@@ -23,11 +23,13 @@
 #   herdr-agent open                 this folder's herdr session, in a shell here (bare herdr runs this)
 #   herdr-agent on | off | status   the switch; off runs every agent right here
 #   herdr-agent session [dir]       the herdr session a folder's agents go to
-#   herdr-agent ps [session]        agents: tab name, status, age, agent, session, workspace, tab number, directory
+#   herdr-agent ps [session]        agents: tab name, status, age, agent, session, workspace, tab number, directory,
+#                                   session ID
 #                                   (on a terminal each line is cut at its width; piped, lines stay whole)
 #                                   (see one: herdr --session S pane read PANE --source visible)
 #   herdr-agent attach [session pane]  show a running agent in this terminal (none given: pick one);
-#                                   it moves here from any other tab showing it
+#                                   it moves here from any other tab showing it. Picking, type the tab name
+#                                   or herdr session, or 4 or more characters of the session ID
 #   herdr-agent attach --remote <ssh-target> [herdr options]
 #                                   herdr --remote, noted so the tab comes back after a cmux
 #                                   restart; in a cmux tab, `herdr --remote …` runs this
@@ -1941,25 +1943,28 @@ cmd_status() {
 # Location and status for each agent. The picker carries an opaque session/pane
 # key beside the display, so spaces and duplicate titles never choose the target.
 agent_table() {
-  local session workspaces tabs panes pane agent pid age ages rows line i picker=0
-  local -a fields widths
+  local session workspaces tabs panes pane agent value info pid age running rows line i picker=0
+  local -a fields widths words
   local -A age_by_pid
+  local hex='[0-9a-f]' uuid
+  uuid="$hex(#c8)-$hex(#c4)-$hex(#c4)-$hex(#c4)-$hex(#c12)"
   while read -r pid age; do
     [[ $pid == <-> ]] && age_by_pid[$pid]=$age
   done < <(ps -axo pid=,etime= 2>/dev/null)
   [[ ${1:-} == --picker ]] && { picker=1; shift; }
   rows=$({
     # keep the column order in step with the jq field list below and cmd_attach's --nth
-    print -r -- $'-\tTAB NAME\tSTATUS\tAGE\tAGENT\tSESSION\tWORKSPACE\tTAB\tCWD'
+    print -r -- $'-\tTAB NAME\tSTATUS\tAGE\tAGENT\tSESSION\tWORKSPACE\tTAB\tCWD\tSESSION ID'
     for session in "$@"; do
       workspaces=$(h $session workspace list 2>/dev/null |
         jq -ce '.result.workspaces | if type == "array" then . else [] end') || workspaces='[]'
       tabs=$(h $session tab list 2>/dev/null |
         jq -ce '.result.tabs | if type == "array" then . else [] end') || tabs='[]'
       panes=$(h $session pane list 2>/dev/null) || continue
-      ages=$(
-        while IFS=$'\t' read -r pane agent; do
-          pid=$(h $session pane process-info --pane "$pane" 2>/dev/null |
+      # each agent's age, and its session ID: herdr's, else the one its start command resumes
+      running=$(
+        while IFS=$'\t' read -r pane agent value; do
+          info=$(h $session pane process-info --pane "$pane" 2>/dev/null |
             jq -r --arg agent "$agent" '
               .result.process_info as $info
               | [$info.foreground_processes[]?
@@ -1968,18 +1973,28 @@ agent_table() {
               | ([$matches[] | select(.pid == $info.foreground_process_group_id)][0]
                  // [$matches[] | select(.pid == $info.shell_pid)][0]
                  // (if ($matches | length) == 1 then $matches[0] else null end))
-              | .pid // empty') || continue
-          [[ $pid == <-> && -n ${age_by_pid[$pid]:-} ]] || continue
-          print -r -- "$pane"$'\t'"${age_by_pid[$pid]}"
-        done < <(jq -r '.result.panes[] | select(.agent != null) | [.pane_id, .agent] | @tsv' <<<$panes)
+              | select(. != null)
+              | .pid, (.argv // [] | .[1:] | @sh)') || info=
+          pid=${info%%$'\n'*} age=
+          [[ $pid == <-> ]] && age=${age_by_pid[$pid]:-}
+          if [[ $value != *${~uuid}* && $info == *$'\n'* ]]; then
+            # quoted, not split on lines: a prompt in the command can hold newlines
+            words=("${(@Q)${(z)info#*$'\n'}}")
+            value=$(resume_id $agent "${words[@]}")
+          fi
+          # the last UUID: Pi's value is its session file's path
+          [[ $value == (#b)*(${~uuid})* ]] && value=$match[1] || value=
+          print -r -- "$pane"$'\t'"$age"$'\t'"$value"
+        done < <(jq -r '.result.panes[] | select(.agent != null)
+          | [.pane_id, .agent, .agent_session.value] | @tsv' <<<$panes)
       )
-      ages=$(print -r -- "$ages" | jq -Rn '
-        [inputs | split("\t") | select(length == 2) | {key: .[0], value: .[1]}] | from_entries')
-      jq -r --arg s $session --argjson ages "$ages" \
+      running=$(print -r -- "$running" | jq -Rn '
+        [inputs | split("\t") | select(length == 3) | {key: .[0], value: {age: .[1], id: .[2]}}] | from_entries')
+      jq -r --arg s $session --argjson running "$running" \
         --argjson workspaces "$workspaces" --argjson tabs "$tabs" '
         def age:
           try (
-            if . == null then "-" else
+            if . == null or . == "" then "-" else
               split("-") as $parts
               | ($parts[-1] | split(":") | map(tonumber)) as $clock
               | ((if ($parts | length) == 2 then ($parts[0] | tonumber) * 86400 else 0 end)
@@ -2001,7 +2016,8 @@ agent_table() {
         | ([$workspaces[] | select(.workspace_id == $pane.workspace_id)][0].label) as $workspace
         | ([$tabs[] | select(.tab_id == $pane.tab_id)][0].number) as $tab
         | ([$s, .pane_id] | tojson | @base64) as $key
-        | [.terminal_title_stripped, .agent_status, ($ages[.pane_id] | age), .agent, $s, $workspace, $tab, .cwd]
+        | $running[.pane_id] as $now
+        | [.terminal_title_stripped, .agent_status, ($now.age | age), .agent, $s, $workspace, $tab, .cwd, $now.id]
         | map(display) | join("\t") | $key + "\t" + .' <<<$panes
     done
   })
@@ -2199,6 +2215,13 @@ restore_claude_tab() {
   attach ${=line} takeover
 }
 
+# Text that can be part of a session ID. It must agree with the fzf switch in cmd_attach, which
+# can't call a zsh function
+id_text() {
+  local text=${${1## #}%% #}
+  [[ $text == [0-9a-f-](#c4,) ]]
+}
+
 # show a running pane in this terminal, taking it over from any other screen;
 # with no arguments, pick one of the running agents; --restore: see restore_tab
 cmd_attach() {
@@ -2213,9 +2236,57 @@ cmd_attach() {
     (( $+commands[fzf] )) ||
       die "picking needs fzf; or name one: herdr-agent attach <session> <pane> (pane IDs: herdr --session <session> pane list)"
     (( $#sessions )) || die "no herdr session is running"
-    # --nth=1,5 are agent_table's tab name and session columns
-    choice=$(agent_table --picker $sessions | fzf --delimiter=$'\t' --with-nth=2.. \
-      --nth=1,5 --exact --no-hscroll --tabstop=1 --header-lines=1 --reverse --height=40% --prompt='attach to: ') || exit 1
+    # --nth=1,5 are agent_table's tab name and session columns, 9 its session ID
+    local fl=(--delimiter=$'\t' --with-nth=2.. --header-lines=1 --exact)
+    # Keep in step with id_text. Characters are spelled out because macOS sh matches capitals against a-f
+    local switch='
+      q=$FZF_QUERY
+      while :; do case $q in " "*) q=${q# } ;; *" ") q=${q% } ;; *) break ;; esac; done
+      case $q in
+        *[!0123456789abcdef-]*|""|?|??|???) echo "change-nth(1,5)" ;;
+        *) echo "change-nth(1,5,9)" ;;
+      esac'
+    local tmp w rd rows found rc text row nth
+    local -a matches
+    # written and read through two handles, then deleted at once: zsh skips an EXIT trap on Ctrl-C and exec
+    tmp=$(mktemp "${TMPDIR:-/tmp}/herdr-agent-pick.XXXXXX") && exec {w}>|$tmp {rd}<$tmp && rm -f -- $tmp || {
+      [[ -z $tmp ]] || rm -f -- $tmp
+      die "picking needs a temp file in ${TMPDIR:-/tmp}"
+    }
+    # fzf opens before the table is ready, so an ID pasted at once isn't lost
+    found=$({
+      rows=$(agent_table --picker $sessions)
+      print -r -- "$rows" >&$w
+      print -r -- "$rows"
+    } | (
+      found=$(fzf $fl --nth=1,5 --no-hscroll --tabstop=1 --reverse --height=40% --prompt='attach to: ' \
+        --print-query --with-shell='/bin/sh -c' --bind "change:transform:$switch")
+      rc=$?
+      # Enter came on no row before the table was written: say what the wait is for
+      (( rc == 1 )) && [[ -n ${found// } && ! -s /dev/fd/$rd ]] && warn "looking for \"${${found## #}%% #}\"…"
+      print -r -- "$found"
+      exit $rc
+    ))
+    rc=$?
+    (( rc > 1 )) && exit 1
+    rows=$(cat <&$rd)
+    exec {w}>&- {rd}<&-
+    text=${found%%$'\n'*} row=
+    [[ $found == *$'\n'* ]] && row=${found#*$'\n'}
+    text=${${text## #}%% #}
+    if [[ -n $text ]]; then
+      # Enter can come before fzf's search catches up, so the row is checked against the text here
+      nth=1,5
+      id_text $text && nth=1,5,9
+      matches=(${(f)"$(fzf $fl --nth=$nth --filter=$text <<<$rows)"})
+      if (( ! ${matches[(Ie)$row]} )); then
+        (( $#matches )) || die "no running agent matches \"$text\""
+        (( $#matches == 1 )) || die "\"$text\" matches $#matches agents; run attach again and pick one"
+        row=$matches[1]
+      fi
+    fi
+    [[ -n $row ]] || exit 1
+    choice=$row
     target=("${(@f)$(print -r -- "${choice%%$'\t'*}" | jq -Rr '@base64d | fromjson | .[]')}")
     (( $#target == 2 )) || die "invalid picker selection"
     session=${target[1]} pane=${target[2]}
@@ -2226,6 +2297,9 @@ cmd_attach() {
   terminal=$(h $session pane list 2>/dev/null |
     jq -r --arg p $pane '.result.panes[] | select(.pane_id == $p) | .terminal_id')
   [[ -n $terminal ]] || die "no pane $pane in herdr session $session (see: herdr --session $session pane list)"
+  # after the picker, keys typed since fzf closed must not reach the agent
+  local junk
+  [[ -n $choice ]] && while read -s -t 0 -k 1 junk; do :; done
   attach $session $terminal $pane takeover
 }
 

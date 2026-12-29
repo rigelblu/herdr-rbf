@@ -11,7 +11,8 @@
 #   - checks bare herdr (herdr-agent open) opens the folder's own session in a shell tab there:
 #     the tab it picks, the ways it fails, and that it writes nothing but a lock
 #   - checks the attach picker and ps against a canned herdr: columns lined up, typed text matched
-#     as plain text in the tab name and session, ps cut at a terminal's width and whole in a pipe
+#     as plain text in the tab name, session and session ID, the row checked against it after Enter,
+#     ps cut at a terminal's width and whole in a pipe
 # With --with-claude it also starts the real claude (no prompt is sent), then
 # resumes its session and checks the launcher attached instead of starting a copy.
 # Run it from a folder Claude already trusts. The session is removed at the end.
@@ -1602,9 +1603,9 @@ else
 fi
 
 # Scenario 22: the attach picker and ps keep their columns lined up, match typed text as
-# plain text in the tab name and session, and cut ps at a terminal's width
+# plain text in the tab name, session and session ID, and cut ps at a terminal's width
 # Unlike stub_herdr, the canned herdr forwards nothing, so no real session is read.
-# The column order lives in three places in the launcher: the header, the jq field list and --nth=1,5
+# The column order lives in three places in the launcher: the header, the jq field list and --nth=1,5,9
 pk=$work/picker
 mkdir -p -- $pk/bin $pk/data/probe-a $pk/data/probe-b
 real_fzf=${commands[fzf]:-}
@@ -1617,6 +1618,18 @@ pk_rows=(
   "p4;probe-b;pi-21 | agy model;idle;pi;wsc;6;/x/42/y;91004;11:05"
   "p5;probe-b;Stacked PRs for nw-0;done;codex;wsd;8;/h/prs;91005;01:10"
 )
+# What names each pane's session: herdr's own value, and the words after the program in the command
+# that started the agent. Three of the IDs start 01a1
+pk_id=(p1 7c1e0f52-3b7d-4c55-9a41-0d6b8e2f9a13 p2 01a1b2c3-1111-4222-8333-444455556666 p3 -
+  p4 01a1d4e5-2222-4333-8444-555566667777 p5 01a1f6a7-3333-4444-8555-666677778888)
+typeset -A pk_ids=($pk_id) pk_value pk_words
+pk_value=(p1 $pk_ids[p1]
+  p4 "/h/aaaaaaaa-0000-4000-8000-000000000000/2026-12-29T10-00-00_$pk_ids[p4].jsonl")
+pk_words=(
+  p1 '["--resume","eeeeeeee-0000-4000-8000-000000000000"]'
+  p2 '["--append-system-prompt","it'\''s two\nlines","--append-system-prompt","","--resume","'$pk_ids[p2]'"]'
+  p3 '["--conversation","my-notes"]'
+  p5 '["resume","'$pk_ids[p5]'"]')
 for pk_s in probe-a probe-b; do
   pk_panes=() pk_wss=() pk_tabs=()
   for pk_row in $pk_rows; do
@@ -1626,12 +1639,15 @@ for pk_s in probe-a probe-b; do
     [[ $pk_f[6] == - ]] && pk_ws=w_none
     [[ $pk_f[7] == - ]] && pk_tab=t_none
     pk_panes+=("$(jq -nc --arg p $pk_f[1] --arg w $pk_ws --arg t $pk_tab --arg title $pk_f[3] --arg st $pk_f[4] \
-      --arg a $pk_f[5] --arg cwd $pk_f[8] '{pane_id: $p, terminal_id: ("term_" + $p), workspace_id: $w, tab_id: $t,
-      agent: $a, agent_status: $st, terminal_title_stripped: $title, cwd: $cwd}')")
+      --arg a $pk_f[5] --arg cwd $pk_f[8] --arg id "${pk_value[$pk_f[1]]:-}" '{pane_id: $p,
+      terminal_id: ("term_" + $p), workspace_id: $w, tab_id: $t, agent: $a, agent_status: $st,
+      terminal_title_stripped: $title, cwd: $cwd}
+      + (if $id == "" then {} else {agent_session: {value: $id}} end)')")
     [[ $pk_f[6] == - ]] || pk_wss+=("$(jq -nc --arg w $pk_ws --arg l $pk_f[6] '{workspace_id: $w, label: $l}')")
     [[ $pk_f[7] == - ]] || pk_tabs+=("$(jq -nc --arg t $pk_tab --argjson n $pk_f[7] '{tab_id: $t, number: $n}')")
-    jq -nc --argjson pid $pk_f[9] --arg a $pk_f[5] '{result: {process_info: {shell_pid: ($pid + 5000),
-      foreground_process_group_id: $pid, foreground_processes: [{name: $a, argv0: $a, argv: [$a], pid: $pid}]}}}' \
+    jq -nc --argjson pid $pk_f[9] --arg a $pk_f[5] --argjson words "${pk_words[$pk_f[1]]:-[]}" '{result:
+      {process_info: {shell_pid: ($pid + 5000), foreground_process_group_id: $pid,
+      foreground_processes: [{name: $a, argv0: $a, argv: ([$a] + $words), pid: $pid}]}}}' \
       >$pk/data/pi-$pk_f[1].json
     print -r -- "$pk_f[9] $pk_f[10]" >>$pk/data/ps.txt
   done
@@ -1642,12 +1658,13 @@ done
 cat >$pk/bin/herdr <<'EOF2'
 #!/bin/zsh -f
 d=${0:h:h}/data
+print -r -- "$*" >>$d/calls.log
 [[ $1 == session && $2 == list ]] && { cat $d/sessions.json; exit 0 }
 [[ $1 == --session ]] || exit 1
 s=$2
 shift 2
 case "$1 $2" in
-  ("workspace list") cat $d/$s/workspace.json ;;
+  ("workspace list") [[ -z ${PK_SLOW:-} ]] || sleep 1; cat $d/$s/workspace.json ;;
   ("tab list") cat $d/$s/tab.json ;;
   ("pane list") cat $d/$s/pane.json ;;
   ("pane process-info") cat $d/pi-$4.json ;;
@@ -1656,13 +1673,29 @@ esac
 EOF2
 print -r -- '#!/bin/zsh -f' >$pk/bin/ps
 print -r -- "cat ${(q)pk}/data/ps.txt" >>$pk/bin/ps
+# Stand-in fzf: notes its arguments and rows. With PK_TYPED set it closes as though Enter came with
+# that text typed, on data row PK_ROW (0: on no row). With PK_EARLY set it closes without reading
+# the rows, as though Enter beat them. --filter goes to the real fzf
 cat >$pk/bin/fzf <<EOF2
 #!/bin/zsh -f
-print -rl -- "\$@" >${(q)pk}/fzf.args
-cat >${(q)pk}/fzf.in
-exit 1
+[[ " \$* " == *' --filter='* ]] && exec ${(q)real_fzf} "\$@"
+print -rN -- "\$@" >${(q)pk}/fzf.args
+[[ -n \${PK_EARLY:-} ]] || cat >${(q)pk}/fzf.in
+(( \${+PK_TYPED} )) || exit 1
+print -r -- "\$PK_TYPED"
+(( PK_ROW )) || exit \${PK_RC:-1}
+sed -n "\$(( PK_ROW + 1 ))p" ${(q)pk}/fzf.in
 EOF2
-chmod +x $pk/bin/herdr $pk/bin/ps $pk/bin/fzf
+# Stand-in attach: records what it was given, and with PK_KEYS set, any keys that reach it
+cat >$pk/bin/record <<EOF2
+#!/bin/zsh -f
+print -r -- "\$@" >${(q)pk}/recorded
+(( \${+PK_KEYS} )) || exit 0
+keys=
+while read -t 1 -k 1 k; do keys+=\$k; done
+print -rn -- \$keys >${(q)pk}/keys
+EOF2
+chmod +x $pk/bin/herdr $pk/bin/ps $pk/bin/fzf $pk/bin/record
 print -r -- '#!/bin/zsh -f' >$pk/widths
 cat >>$pk/widths <<'EOF2'
 emulate -R zsh
@@ -1678,21 +1711,24 @@ while IFS= read -r l; do
 done
 EOF2
 chmod +x $pk/widths
-mkdir -p -- $pk/state
-pk_env=(env -i HOME=$HOME USER=$USER TERM=$TERM LANG=en_US.UTF-8 PATH=$pk/bin:$PATH HERDR_AGENT_STATE_DIR=$pk/state)
+mkdir -p -- $pk/state $pk/tmp
+pk_env=(env -i HOME=$HOME USER=$USER TERM=$TERM LANG=en_US.UTF-8 PATH=$pk/bin:$PATH HERDR_AGENT_STATE_DIR=$pk/state
+  TMPDIR=$pk/tmp HERDR_AGENT_ATTACH=$pk/bin/record)
 
 # 22.1 the picker passes fzf its flags, and the header names the columns in order
-rm -f -- $pk/fzf.args $pk/fzf.in
+rm -f -- $pk/fzf.args $pk/fzf.in $pk/data/calls.log
 ( /usr/bin/script -q $pk/attach.out $pk_env $launcher attach >/dev/null )
-pk_args=(${(f)"$(<$pk/fzf.args 2>/dev/null)"})
+split_nul pk_args $pk/fzf.args 2>/dev/null
+pk_args=("${(@)pk_args[1,-2]}")
+pk_calls=$(grep -c 'pane process-info' $pk/data/calls.log 2>/dev/null)
 pk_first=("${(@ps:\t:)$(head -n1 $pk/fzf.in 2>/dev/null)}")
 pk_header=${(j:|:)${(@)pk_first[2,-1]%% ##}}
 pk_missing=()
-for pk_flag in --nth=1,5 --exact --no-hscroll --tabstop=1 --header-lines=1; do
+for pk_flag in --nth=1,5 --exact --no-hscroll --tabstop=1 --header-lines=1 --print-query '--with-shell=/bin/sh -c'; do
   (( ${pk_args[(Ie)$pk_flag]} )) || pk_missing+=($pk_flag)
 done
-if (( $#pk_missing == 0 )) && [[ $pk_header == 'TAB NAME|STATUS|AGE|AGENT|SESSION|WORKSPACE|TAB|CWD' ]]; then
-  pass "the picker hands fzf --nth=1,5 --exact --no-hscroll --tabstop=1, and its header reads tab name first"
+if (( $#pk_missing == 0 )) && [[ $pk_header == 'TAB NAME|STATUS|AGE|AGENT|SESSION|WORKSPACE|TAB|CWD|SESSION ID' ]]; then
+  pass "the picker hands fzf --nth=1,5 --exact --no-hscroll --tabstop=1 --print-query --with-shell, and its header ends in SESSION ID"
 else
   fail "picker flags or header: missing [${pk_missing[*]}], header '$pk_header', args: ${pk_args[*]}"
 fi
@@ -1708,11 +1744,32 @@ else
   fail "picker rows ($pk_rows_seen) pad to ${#pk_widths} different widths, or cut a value: ${(j: / :)pk_widths}"
 fi
 
+# 22.2b each row ends in its session ID, wherever it came from, for one process-info call an agent
+pk_lines=(${(f)pk_whole})
+pk_id_case() {
+  local desc=$1 pane got misses=()
+  shift
+  for pane in "$@"; do
+    got=${pk_lines[$(( ${pane#p} + 1 ))]##*$'\t'}
+    [[ $got == "$pk_ids[$pane]" ]] || misses+=("$pane shows '$got', not '$pk_ids[$pane]'")
+  done
+  if (( $#misses == 0 )); then pass "$desc"; else fail "$desc: ${(j:, :)misses}"; fi
+}
+pk_id_case "a row ends in the ID herdr holds, over the one in the start command" p1
+pk_id_case "an agent herdr has no ID for shows the one its start command resumes" p2 p5
+pk_id_case "a Pi session's file path shows as its bare ID" p4
+pk_id_case "an agent with no ID anywhere shows -, and a saved name doesn't count" p3
+if [[ $pk_calls == $#pk_rows ]]; then
+  pass "the list asks herdr about each agent's process once: $pk_calls calls"
+else
+  fail "the list made ${pk_calls:-no} process-info calls for ${#pk_rows} agents"
+fi
+
 # 22.3 typed text matches the tab name and the session, as plain text, and nothing else
 if [[ -z $real_fzf ]]; then
   skip "typed text matching: fzf isn't installed"
 else
-  pk_match() { $real_fzf "${pk_args[@]}" --filter=$1 <$pk/fzf.in | while IFS= read -r l; do print -r -- "${${(@ps:\t:)l}[2]%% ##}"; done }
+  pk_match() { $real_fzf "${(@)pk_args:#--print-query}" --filter=$1 <$pk/fzf.in | while IFS= read -r l; do print -r -- "${${(@ps:\t:)l}[2]%% ##}"; done }
   pk_42=$(pk_match 42)
   pk_b=(${(f)"$(pk_match probe-b)"})
   pk_none=$(pk_match cm142)
@@ -1766,6 +1823,102 @@ if (( $#pk_pipe == 6 && pk_over58 >= 1 )) && [[ ${(j::)pk_pipe} != *··* ]] &&
   pass "ps in a pipe prints whole lines, wider than the terminal, with no cut marker"
 else
   fail "ps in a pipe: ${#pk_pipe} lines, widths ${pk_wpipe[*]}"
+fi
+
+# 22.6 the launcher's test for "looks like an ID" and the one fzf runs as the text changes agree
+pk_agree=$(
+  eval "$(sed '/^case \$invoked in/,$d' $launcher)"
+  switch=${${(M)pk_args:#change:transform:*}[1]#change:transform:}
+  uuid=$pk_ids[p1]
+  for want text in no 42 no 161 yes 2813 yes f94-5 no pi-83 no rebase no ABCD no é123 yes $uuid yes "  $uuid  "; do
+    got=no
+    id_text $text 2>/dev/null && got=yes
+    case $(LC_ALL=en_US.UTF-8 FZF_QUERY=$text /bin/sh -c "$switch" 2>/dev/null) in
+      ('change-nth(1,5,9)') got+=,yes ;;
+      ('change-nth(1,5)') got+=,no ;;
+      (*) got+=,none ;;
+    esac
+    [[ $got == $want,$want ]] || print -r -- "'$text' want $want, got id_text,fzf = $got"
+  done
+)
+if [[ -z $pk_agree ]]; then
+  pass "id_text and fzf's column switch agree on what looks like an ID"
+else
+  fail "id_text and fzf's column switch: ${(j:; :)${(f)pk_agree}}"
+fi
+
+# 22.7 after Enter, the row is checked against the typed text before anything opens
+# pk_pick <typed> <row> [VAR=value...]: what got recorded, the exit code, and what the terminal showed
+pk_pick() {
+  local typed=$1 row=$2
+  shift 2
+  rm -f -- $pk/recorded $pk/pick.out
+  ( /usr/bin/script -q $pk/pick.out $pk_env "PK_TYPED=$typed" PK_ROW=$row "$@" $launcher attach >/dev/null )
+  pk_rc=$?
+  pk_got=
+  [[ -f $pk/recorded ]] && pk_got=$(<$pk/recorded)
+  typed $pk/pick.out
+}
+pk_case() {
+  local desc=$1 want_got=$2 want_rc=$3 want_said=$4
+  if [[ $pk_got == "$want_got" && $pk_rc == $want_rc && $typed_text == *${want_said}* ]]; then
+    pass "$desc"
+  else
+    fail "$desc: recorded '$pk_got', exit $pk_rc, said '${typed_text//$'\n'/ }'"
+  fi
+}
+if [[ -z $real_fzf ]]; then
+  skip "the check after Enter: fzf isn't installed"
+else
+  # row 1 is p1. Of the texts below, its tab name and session hold none, and its ID only 7c1
+  pk_pick $pk_ids[p4] 1
+  pk_case "Enter on a row the ID doesn't match opens the agent the ID names" 'probe-b term_p4 p4' 0 ''
+  pk_pick "  $pk_ids[p4]  " 1
+  pk_case "spaces around a pasted ID change nothing" 'probe-b term_p4 p4' 0 ''
+  pk_pick ffffffff 1
+  pk_case "an ID nothing matches opens nothing and says so" '' 1 'herdr-agent: no running agent matches "ffffffff"'
+  pk_pick 01a1 1
+  pk_case "a text three rows match, on another row, opens nothing and says so" '' 1 \
+    'herdr-agent: "01a1" matches 3 agents; run attach again and pick one'
+  pk_pick 7c1 1
+  pk_case "a short text only a session ID holds is refused after Enter" '' 1 'herdr-agent: no running agent matches "7c1"'
+  pk_pick 01a1 4
+  pk_case "one of several matches, picked, opens" 'probe-b term_p4 p4' 0 ''
+  pk_pick '' 2
+  pk_case "Enter with nothing typed opens the highlighted row" 'probe-a term_p2 p2' 0 ''
+  pk_pick $pk_ids[p2] 0 PK_EARLY=1 PK_SLOW=1
+  pk_case "Enter before the list is ready says it's looking, then opens the agent" 'probe-a term_p2 p2' 0 \
+    "herdr-agent: looking for \"$pk_ids[p2]\"…"
+  pk_pick ffffffff 0
+  if [[ $typed_text == *'no running agent matches "ffffffff"'* && $typed_text != *'looking for'* && -z $pk_got ]]; then
+    pass "with the list loaded, an ID nothing matches says only that, not that it's looking"
+  else
+    fail "with the list loaded: recorded '$pk_got', said '${typed_text//$'\n'/ }'"
+  fi
+  pk_pick '' 0 PK_RC=130
+  pk_case "Esc opens nothing" '' 1 ''
+  [[ $typed_text != *herdr-agent* ]] || fail "Esc printed: $typed_text"
+
+  # 22.8 keys pressed while it looks never reach the agent that opens
+  # (the slow herdr holds the table back 2 seconds; a y with Enter, then a bare y, land in that wait)
+  rm -f -- $pk/recorded $pk/keys $pk/pick.out
+  { sleep 1; print -n 'y\r'; sleep 0.2; print -n y; sleep 5 } |
+    /usr/bin/script -q $pk/pick.out $pk_env PK_TYPED=$pk_ids[p2] PK_ROW=0 PK_EARLY=1 PK_SLOW=1 PK_KEYS=1 \
+      $launcher attach >/dev/null
+  typed $pk/pick.out
+  if [[ -f $pk/recorded && -f $pk/keys && ! -s $pk/keys && $typed_text == *'looking for'* ]]; then
+    pass "keys pressed while it looks are thrown away before the attach"
+  else
+    fail "keys after Enter: recorded '$(cat $pk/recorded 2>/dev/null)', reached the agent: ${(qqqq)$(cat $pk/keys 2>/dev/null)}, said '${typed_text//$'\n'/ }'"
+  fi
+
+  # 22.9 the picker's temp file is gone, whichever way it ended (the last one by exec, which skips traps)
+  pk_left=($pk/tmp/*(ND))
+  if (( $#pk_left == 0 )); then
+    pass "the picker left no temp file"
+  else
+    fail "the picker left: ${pk_left[*]}"
+  fi
 fi
 
 print
