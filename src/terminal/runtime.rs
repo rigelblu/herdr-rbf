@@ -371,6 +371,10 @@ impl TerminalRuntime {
         self.0.viewport_row_offset(area_height)
     }
 
+    pub(crate) fn window_edges_may_link(&self, row_offset: u16, area_height: u16) -> (bool, bool) {
+        self.0.window_edges_may_link(row_offset, area_height)
+    }
+
     pub fn synchronized_output_active(&self) -> bool {
         self.0.synchronized_output_active()
     }
@@ -438,7 +442,6 @@ impl TerminalRuntime {
         self.0.extract_selection(selection)
     }
 
-    /// Returns the row offset the pane was drawn with.
     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) -> u16 {
         self.0.render(frame, area, show_cursor)
     }
@@ -644,6 +647,10 @@ impl TerminalRuntime {
 
     pub(crate) fn test_scroll_metrics_reads(&self) -> usize {
         self.0.test_scroll_metrics_reads()
+    }
+
+    pub(crate) fn test_row_offset_reads(&self) -> usize {
+        self.0.test_row_offset_reads()
     }
 
     #[cfg(unix)]

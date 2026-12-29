@@ -188,10 +188,12 @@ pub(super) fn render_pane_scrollbar(
     frame: &mut Frame,
     info: &PaneInfo,
     rt: &crate::terminal::TerminalRuntime,
+    row_offset: u16,
 ) {
     let Some(metrics) = rt.scroll_metrics() else {
         return;
     };
+    let metrics = metrics.for_viewer(info.inner_rect.height, row_offset);
     let Some(track) = pane_scrollbar_rect(info) else {
         return;
     };

@@ -12,7 +12,7 @@ Flavour releases use the version in `rbf/RBF_VERSION`; upstream's release histor
 *Note: `v0.18.1` was claimed by `#hrdr-51` (PR #26, merged on `master` at `b873aa37`) but never cut in `rbf/RBF_VERSION` or `rbf/CHANGELOG.md`; both `#hrdr-51` and `#hrdr-53` are included in this build.*
 
 ## 🟠⋯ Fixed for End Users
-- 2026-12-29 - fix | On my phone (Rex, Moshi), I see the full bottom prompt and wrapped lines of an agent pane even while it's open in cmux: phone views now resize the viewed tab on interaction (restoring cmux automatically when you switch tabs, disconnect, or return to cmux) and anchor passive shorter viewports to the last non-blank row clamped by the visible cursor (#hrdr-53)
+- 2026-12-29 - fix | On my phone (Rex, Moshi), I see the full bottom prompt and wrapped lines of an agent pane even while it's open in cmux, and I copy the lines I pick. cmux gets its size back when I return to it, switch tabs or disconnect (#hrdr-53)
 - 2026-12-24 - fix | An agy session's name now shows on its herdr tab, and renaming the session updates it. Needs agy 1.6.1 or later. An agy that was already running before v0.18.0 shows its name after you restart it (#hrdr-51)
 
 ---

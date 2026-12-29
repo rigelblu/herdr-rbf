@@ -206,6 +206,8 @@ pub(crate) struct GhosttyPaneTerminal {
     pub core: Mutex<GhosttyPaneCore>,
     #[cfg(test)]
     pub(super) scroll_metrics_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) row_offset_reads: std::sync::atomic::AtomicUsize,
     #[cfg(all(test, unix))]
     pub(super) detection_text_reads: std::sync::atomic::AtomicUsize,
     key_encoder: Mutex<crate::ghostty::KeyEncoder>,
@@ -218,7 +220,6 @@ pub(crate) type TestRenderHook = Box<dyn FnOnce(&mut crate::ghostty::Terminal) +
 pub(crate) struct GhosttyPaneCore {
     #[cfg(test)]
     pub dirty_collection_hook: Option<Box<dyn FnOnce() + Send>>,
-    /// Runs at the start of render_with_row_offset, before cells are drawn.
     #[cfg(test)]
     pub render_hook: Option<TestRenderHook>,
     pub terminal: crate::ghostty::Terminal,
@@ -663,7 +664,6 @@ impl PaneTerminal {
         self.ghostty.extract_selection(selection)
     }
 
-    /// Returns the row offset the pane was drawn with.
     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) -> u16 {
         self.ghostty
             .render_with_row_offset(frame, area, show_cursor)
@@ -671,6 +671,10 @@ impl PaneTerminal {
 
     pub(crate) fn viewport_row_offset(&self, area_height: u16) -> u16 {
         self.ghostty.viewport_row_offset(area_height)
+    }
+
+    pub(crate) fn window_edges_may_link(&self, row_offset: u16, area_height: u16) -> (bool, bool) {
+        self.ghostty.window_edges_may_link(row_offset, area_height)
     }
 
     pub(crate) fn viewport_cursor_state(
@@ -1318,6 +1322,8 @@ impl GhosttyPaneTerminal {
         Ok(Self {
             #[cfg(test)]
             scroll_metrics_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            row_offset_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, unix))]
             detection_text_reads: std::sync::atomic::AtomicUsize::new(0),
             core: Mutex::new(GhosttyPaneCore {
@@ -2516,9 +2522,25 @@ impl GhosttyPaneTerminal {
     }
 
     pub(crate) fn viewport_row_offset(&self, area_height: u16) -> u16 {
+        #[cfg(test)]
+        self.row_offset_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.core.lock().ok().map_or(0, |mut core| {
             ghostty_viewport_row_offset(&mut core, area_height)
         })
+    }
+
+    /// `TerminalDirtyPatch`'s edge flags for a window inside the screen.
+    pub(crate) fn window_edges_may_link(&self, row_offset: u16, area_height: u16) -> (bool, bool) {
+        self.core
+            .lock()
+            .ok()
+            .and_then(|core| {
+                core.terminal
+                    .window_edge_tokens_may_link(row_offset, area_height)
+                    .ok()
+            })
+            .unwrap_or((true, true))
     }
 
     /// The cursor in PTY rows, with the row offset a viewer of this height uses.
@@ -2576,7 +2598,6 @@ impl GhosttyPaneTerminal {
         self.render_with_row_offset(frame, area, show_cursor);
     }
 
-    /// Draws the pane and returns the row offset it drew with.
     pub(crate) fn render_with_row_offset(
         &self,
         frame: &mut Frame,
@@ -2845,6 +2866,10 @@ fn ghostty_viewport_row_offset(core: &mut GhosttyPaneCore, area_height: u16) -> 
     };
     if area_height == 0 || pty_rows <= area_height {
         return 0;
+    }
+    let scrollbar = core.terminal.scrollbar().ok();
+    if scrollbar.is_some_and(|bar| bar.offset + bar.len < bar.total) {
+        return crate::pane::viewport_anchor::scrolled_row_offset(pty_rows, area_height);
     }
     let current = current_cursor_state(core);
     let cursor_y = effective_cursor_state(core, current)

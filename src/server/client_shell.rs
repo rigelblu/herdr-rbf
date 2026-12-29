@@ -312,9 +312,7 @@ pub(super) struct RenderedPaneSurface {
     pub(super) graphics: protocol::SurfaceGraphicsScene,
     pub(super) graphics_delivery: crate::kitty_graphics::surface::DeliveryCache,
     pub(super) graphics_sources: crate::kitty_graphics::surface::SourceFiles,
-    /// Rows each pane was drawn shifted up by, keyed by public pane id.
     pub(super) pane_row_offsets: std::collections::HashMap<String, u16>,
-    /// The cursor or link pass saw another row offset than the cells.
     pub(super) row_offset_mismatch: bool,
 }
 
@@ -381,6 +379,7 @@ pub(super) fn render_attached_terminal_surface(
             &[],
             None,
             Some(tab_target),
+            &[(target_pane_id, drawn_offset)],
             cell_size,
             graphics_delivery,
             client_id,
@@ -401,6 +400,7 @@ pub(super) fn render_attached_terminal_surface(
             scrollbar_rect: None,
             scroll: runtime
                 .scroll_metrics()
+                .map(|metrics| metrics.for_viewer(area.height, drawn_offset))
                 .map(|metrics| protocol::PaneSurfaceScrollMetrics {
                     offset_from_bottom: metrics.offset_from_bottom as u64,
                     max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
@@ -534,13 +534,17 @@ pub(super) fn render_pane_surface(
                             rect: pane.rect.into(),
                             inner_rect: pane.inner_rect.into(),
                             scrollbar_rect: pane.scrollbar_rect.map(Into::into),
-                            scroll: runtime.and_then(|runtime| runtime.scroll_metrics()).map(
-                                |metrics| protocol::PaneSurfaceScrollMetrics {
+                            scroll: runtime
+                                .and_then(|runtime| runtime.scroll_metrics())
+                                .map(|metrics| {
+                                    let row_offset = row_offsets.drawn_for(pane.id);
+                                    metrics.for_viewer(pane.inner_rect.height, row_offset)
+                                })
+                                .map(|metrics| protocol::PaneSurfaceScrollMetrics {
                                     offset_from_bottom: metrics.offset_from_bottom as u64,
                                     max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
                                     viewport_rows: metrics.viewport_rows as u64,
-                                },
-                            ),
+                                }),
                             focused: pane.is_focused,
                             mouse_reporting,
                             sgr_pixel_mouse,
@@ -596,6 +600,7 @@ pub(super) fn render_pane_surface(
             &layout.split_borders,
             popup.as_deref(),
             target,
+            &row_offsets.drawn,
             cell_size,
             graphics_delivery,
             client_id,

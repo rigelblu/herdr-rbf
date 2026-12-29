@@ -3741,7 +3741,6 @@ impl PaneRuntime {
         self.terminal.alternate_screen_active()
     }
 
-    /// The cursor in `area`, with the row offset used to place it.
     pub(crate) fn cursor_state_with_row_offset(
         &self,
         area: Rect,
@@ -3765,6 +3764,10 @@ impl PaneRuntime {
 
     pub(crate) fn viewport_row_offset(&self, area_height: u16) -> u16 {
         self.terminal.viewport_row_offset(area_height)
+    }
+
+    pub(crate) fn window_edges_may_link(&self, row_offset: u16, area_height: u16) -> (bool, bool) {
+        self.terminal.window_edges_may_link(row_offset, area_height)
     }
 
     pub fn synchronized_output_active(&self) -> bool {
@@ -3840,7 +3843,6 @@ impl PaneRuntime {
         result
     }
 
-    /// Returns the row offset the pane was drawn with.
     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) -> u16 {
         self.terminal.render(frame, area, show_cursor)
     }
@@ -4229,6 +4231,13 @@ impl PaneRuntime {
         self.terminal
             .ghostty
             .scroll_metrics_reads
+            .load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn test_row_offset_reads(&self) -> usize {
+        self.terminal
+            .ghostty
+            .row_offset_reads
             .load(Ordering::Relaxed)
     }
 

@@ -1370,13 +1370,21 @@ impl Terminal {
     /// editing visible cells can then make a hidden prefix eligible, or take
     /// one away. Ordinary wrapped prose is neither.
     pub fn viewport_edge_tokens_may_link(&self) -> Result<(bool, bool), Error> {
+        self.window_edge_tokens_may_link(0, self.rows()?)
+    }
+
+    pub fn window_edge_tokens_may_link(
+        &self,
+        first_row: u16,
+        rows: u16,
+    ) -> Result<(bool, bool), Error> {
         let cols = self.cols()?;
-        let rows = u32::from(self.rows()?);
         if cols == 0 || rows == 0 {
             return Ok((false, false));
         }
-        let top = ghostty_viewport_point(0, 0);
-        let bottom = ghostty_viewport_point(cols - 1, rows - 1);
+        let first_row = u32::from(first_row);
+        let top = ghostty_viewport_point(0, first_row);
+        let bottom = ghostty_viewport_point(cols - 1, first_row + u32::from(rows) - 1);
         let above = grid_ref_wrap_state(&self.grid_ref(top)?)?.1 && self.token_may_link(top)?;
         let below =
             grid_ref_wrap_state(&self.grid_ref(bottom)?)?.0 && self.token_may_link(bottom)?;

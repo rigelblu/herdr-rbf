@@ -54,7 +54,10 @@ This directory holds this flavour's docs, scripts, and version metadata. The ups
 - Ordinary mouse drag in an attached agent tab (`herdr terminal attach`, cmux tabs launched via `herdr-agent`) visibly highlights and copies text, while the mouse wheel continues scrolling Herdr's retained scrollback buffer
 - Supported servers provide a one-pane semantic attach surface; older servers fall back to ANSI attachment with Shift-drag copy
 - When `ui.copy_on_select` is false, Ctrl+C (or Cmd+C if forwarded) copies the retained selection
-- If selected cells change during selection or the pane resizes, the selection clears with a notice: `selection changed · drag again`
+- If the selected cells change, or you resize the tab itself, the selection clears with a notice: `selection changed · drag again`. When only the pane behind it changes size, because a phone took it over or gave it back, the selection stays as long as its cells look the same
+
+## 🟠⋯ Read an agent on my phone while it's open in cmux
+- On a phone, an agent pane that's also open in cmux shows its full bottom prompt, with lines wrapped to the phone's width once you tap, type or switch to its tab. Until then you see the bottom rows as cmux laid them out, cut at the phone's right edge. cmux gets its size back when you use it again, or when the phone switches tabs or disconnects
 
 ## 🟠⋯ Wrapped web links
 - HTTP and HTTPS addresses that wrap across terminal rows remain one complete clickable link in the full view and attached agent tabs
@@ -66,7 +69,7 @@ This directory holds this flavour's docs, scripts, and version metadata. The ups
 - Holding the third click and dragging vertically extends inclusive whole visual rows in either direction; horizontal movement never narrows row endpoints
 - Double-click word/token selection and whitespace cancellation stay unchanged
 - Automatic copy follows `ui.copy_on_select`: when true, copies on release with a brief stationary highlight flash; when false, selection is retained for `Ctrl+C` (or `Cmd+C` when forwarded by the host)
-- Retains existing live-buffer selection in ordinary panes across output; ordinary pane resize clears selection silently, while attached agent tabs show the `selection changed · drag again` notice when selected cells change or the attached pane resizes
+- Retains existing live-buffer selection in ordinary panes across output; ordinary pane resize clears selection silently, while attached agent tabs show the `selection changed · drag again` notice when selected cells change or the tab itself resizes. A pane that changes size behind the tab, because a phone took it over or gave it back, clears the selection only when the selected cells change
 
 ## 🟠⋯ Agents that outlive the terminal (herdr-agent)
 - In a project folder, bare `herdr` opens this folder's herdr session, in a shell here: the session that holds the project's agents, in a tab called `shell`. Type it there again and you get the same shell back. `command herdr` is plain herdr for one call. `herdr-agent off` switches bare `herdr` back to plain herdr. `herdr --session default` still opens the old session

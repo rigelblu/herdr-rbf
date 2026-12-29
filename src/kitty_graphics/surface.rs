@@ -575,6 +575,7 @@ pub(crate) fn direct_upload_control(scope: &str, key: &SurfaceGraphicsAssetKey) 
 pub(crate) fn collect_scene(
     app: &crate::app::App,
     surface: crate::ui::TabSurfaceView<'_>,
+    row_offsets: &[(PaneId, u16)],
     popup_content_size: Option<(u16, u16)>,
     cell_size: HostCellSize,
     delivered: &DeliveryCache,
@@ -643,6 +644,7 @@ pub(crate) fn collect_scene(
         &app.state,
         &app.terminal_runtimes,
         surface,
+        row_offsets,
         cell_size,
         &delivered_terminal_images,
     );

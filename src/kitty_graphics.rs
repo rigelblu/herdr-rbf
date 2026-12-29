@@ -297,6 +297,7 @@ fn collect_visible_placements(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     surface: crate::ui::TabSurfaceView<'_>,
+    row_offsets: &[(PaneId, u16)],
     cell_size: HostCellSize,
     delivered_images: &HashMap<HostSourceKey, ImageSignature>,
 ) -> Vec<HostPlacement> {
@@ -348,7 +349,9 @@ fn collect_visible_placements(
             .scroll_metrics()
             .map(|m| m.offset_from_bottom as u32)
             .unwrap_or(0);
-        for placement in pane_placements {
+        let row_offset = crate::pane::viewport_anchor::row_offset_for(row_offsets, info.id);
+        for mut placement in pane_placements {
+            placement.render.viewport_row -= i32::from(row_offset);
             placements.push(HostPlacement {
                 raw_data: None,
                 pane_id: info.id,

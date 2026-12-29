@@ -3,7 +3,7 @@
 //!
 //! The attached client owns the attachment the whole time. Its resize lock is
 //! released while a workspace shell is using the tab, and taken back when the
-//! attached client is used again or no workspace shell views the tab any more.
+//! attached client is used again or no workspace shell shows its pane any more.
 //! Raw `TerminalAttach` clients keep their lock until they disconnect.
 
 use super::*;
@@ -11,8 +11,7 @@ use crate::terminal::TerminalId;
 use crate::ui::TabSurfaceTarget;
 
 impl HeadlessServer {
-    /// The client attached to `terminal_id` through a client shell.
-    pub(super) fn is_semantic_attach_owner(&self, terminal_id: &str) -> Option<u64> {
+    pub(super) fn semantic_attach_owner(&self, terminal_id: &str) -> Option<u64> {
         let client_id = *self.terminal_attach_owners.get(terminal_id)?;
         let client = self.clients.get(&client_id)?;
         (matches!(client.mode, ClientConnectionMode::ClientShell)
@@ -20,7 +19,6 @@ impl HeadlessServer {
         .then_some(client_id)
     }
 
-    /// The semantic-attached terminals a viewer of `target` sees that are locked.
     fn locked_semantic_terminals(&self, target: TabSurfaceTarget) -> Vec<TerminalId> {
         if self.app.state.direct_attach_resize_locks.is_empty() {
             return Vec::new();
@@ -48,9 +46,7 @@ impl HeadlessServer {
                     .state
                     .direct_attach_resize_locks
                     .contains(*terminal_id)
-                    && self
-                        .is_semantic_attach_owner(terminal_id.as_str())
-                        .is_some()
+                    && self.semantic_attach_owner(terminal_id.as_str()).is_some()
             })
             .cloned()
             .collect()
@@ -60,7 +56,6 @@ impl HeadlessServer {
         !self.locked_semantic_terminals(target).is_empty()
     }
 
-    /// Lets the tab's semantic-attached terminals be resized with the tab.
     pub(super) fn release_semantic_attach_locks_for_tab(
         &mut self,
         target: TabSurfaceTarget,
@@ -76,8 +71,6 @@ impl HeadlessServer {
         !released.is_empty()
     }
 
-    /// Gives an attached client its terminal's size back. Returns false, without
-    /// asking for a redraw, when it already has it.
     pub(super) fn reclaim_semantic_attach_geometry(&mut self, client_id: u64) -> bool {
         let Some(client) = self.clients.get(&client_id) else {
             return false;
@@ -85,7 +78,7 @@ impl HeadlessServer {
         let Some(terminal_id) = client.attached_terminal_id() else {
             return false;
         };
-        if self.is_semantic_attach_owner(terminal_id) != Some(client_id) {
+        if self.semantic_attach_owner(terminal_id) != Some(client_id) {
             return false;
         }
         let (cols, rows) = client.terminal_size;
@@ -127,9 +120,6 @@ impl HeadlessServer {
         true
     }
 
-    /// Forward an updated host cell pixel size to a semantic-attached terminal
-    /// when this client currently holds its resize lock, without reclaiming an
-    /// unlocked terminal from an active workspace shell.
     pub(super) fn sync_locked_semantic_attach_cell_size(&self, client_id: u64) {
         let Some(client) = self.clients.get(&client_id) else {
             return;
@@ -137,7 +127,7 @@ impl HeadlessServer {
         let Some(terminal_id) = client.attached_terminal_id() else {
             return;
         };
-        if self.is_semantic_attach_owner(terminal_id) != Some(client_id) {
+        if self.semantic_attach_owner(terminal_id) != Some(client_id) {
             return;
         }
         let Some(terminal_id) = self.terminal_id_by_string(terminal_id) else {
@@ -158,23 +148,20 @@ impl HeadlessServer {
         }
     }
 
-    /// Whether an active workspace shell has the tab of `terminal_id` on screen.
     fn workspace_shell_views_terminal(&self, terminal_id: &str) -> bool {
         let Ok(target) = self.app.resolve_terminal_target(terminal_id) else {
-            return false;
-        };
-        let Some(tab_id) = self.app.public_tab_id(target.ws_idx, target.tab_idx) else {
             return false;
         };
         self.clients.iter().any(|(&client_id, client)| {
             client.attached_terminal_id().is_none()
                 && client.is_active_shell_client()
                 && client.writer.is_some()
-                && self.shell_tab_id_for_client(client_id).as_deref() == Some(tab_id.as_str())
+                && self.shell_client_views_pane(client_id, target.ws_idx, target.pane_id)
         })
     }
 
-    /// Call after anything that moves, deactivates, or removes a workspace shell.
+    /// Call after anything that moves, deactivates, or removes a workspace shell,
+    /// or that zooms a tab.
     pub(super) fn restore_unviewed_semantic_attach_geometry(&mut self) -> bool {
         let mut unviewed = self
             .clients
@@ -185,8 +172,7 @@ impl HeadlessServer {
                     .app
                     .state
                     .direct_attach_resize_locks
-                    .iter()
-                    .any(|locked| locked.as_str() == terminal_id);
+                    .contains(terminal_id);
                 (!locked && !self.workspace_shell_views_terminal(terminal_id)).then_some(client_id)
             })
             .collect::<Vec<_>>();
@@ -198,8 +184,6 @@ impl HeadlessServer {
         restored
     }
 
-    /// Hands vacated tabs to remaining workspace shells, then restores any
-    /// semantic-attached terminals whose tab no active workspace shell views.
     pub(super) fn reapply_shell_and_semantic_attach_geometry(
         &mut self,
         start_pending_agent_resumes: bool,

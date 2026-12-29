@@ -966,33 +966,44 @@ impl HeadlessServer {
         }
         let mut geometry_changed =
             method_claims_geometry && self.reapply_controlled_shell_tab_geometry(false);
-        if reconcile || target_changed {
+        if reconcile || target_changed || method_claims_geometry {
             geometry_changed |= self.restore_unviewed_semantic_attach_geometry();
         }
         changed | geometry_changed
     }
 
-    /// Moves a request's rows out of the window its client was shown, and
-    /// returns where to move the response's rows back.
-    fn shift_client_request_rows(
+    fn shift_client_request(
         &self,
         client_id: u64,
         msg: &mut api::ApiRequestMessage,
     ) -> Option<ShiftedResponse> {
-        use crate::pane::viewport_anchor;
+        use api::schema::Method;
 
+        let pane_id = crate::pane::viewport_anchor::request_window_pane_id(&msg.request.method)?;
         let render_state = &self.clients.get(&client_id)?.render_state;
-        let pane_id = viewport_anchor::request_row_pane_id(&msg.request.method)?;
         let row_offset = render_state.pane_row_offset(pane_id);
-        if row_offset == 0 {
+        let shown = render_state
+            .last_pane_surface()
+            .and_then(|surface| surface.panes.iter().find(|pane| pane.pane_id == pane_id));
+        let Some(shown) = shown else {
+            if let Method::PaneLinkResolve(params) | Method::PaneLinkActivate(params) =
+                &mut msg.request.method
+            {
+                // Which row was clicked is unknown, and no pane is scrolled this far.
+                params.offset_from_bottom = Some(u64::MAX);
+            }
+            return None;
+        };
+        let viewer_rows = shown.inner_rect.height;
+        if self.runtime_by_public_id(pane_id)?.current_size().0 <= viewer_rows {
             return None;
         }
-        let area_height = render_state
-            .last_pane_surface()
-            .and_then(|surface| surface.panes.iter().find(|pane| pane.pane_id == pane_id))
-            .map_or(u16::MAX, |pane| pane.inner_rect.height);
-        viewport_anchor::shift_request_rows(&mut msg.request.method, row_offset);
-        if !viewport_anchor::response_has_rows(&msg.request.method) {
+        if let Method::PaneLinkResolve(params) | Method::PaneLinkActivate(params) =
+            &mut msg.request.method
+        {
+            params.viewport_row = params.viewport_row.saturating_add(row_offset);
+        }
+        if matches!(msg.request.method, Method::PaneLinkActivate(_)) {
             return None;
         }
         let (proxy_tx, response) = std::sync::mpsc::channel();
@@ -1000,7 +1011,32 @@ impl HeadlessServer {
             respond_to: std::mem::replace(&mut msg.respond_to, proxy_tx),
             response,
             row_offset,
-            area_height,
+            viewer_rows,
+        })
+    }
+
+    fn runtime_by_public_id(&self, pane_id: &str) -> Option<&crate::terminal::TerminalRuntime> {
+        let (workspace_index, pane_id) = self.app.parse_pane_id(pane_id)?;
+        self.app.state.runtime_for_pane_in_workspace(
+            &self.app.terminal_runtimes,
+            workspace_index,
+            pane_id,
+        )
+    }
+
+    fn viewer_scroll_info(
+        &self,
+        pane_id: &str,
+        viewer_rows: u16,
+    ) -> Option<api::schema::PaneScrollInfo> {
+        let runtime = self.runtime_by_public_id(pane_id)?;
+        let metrics = runtime
+            .scroll_metrics()?
+            .for_viewer(viewer_rows, runtime.viewport_row_offset(viewer_rows));
+        Some(api::schema::PaneScrollInfo {
+            offset_from_bottom: metrics.offset_from_bottom as u64,
+            max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
+            viewport_rows: metrics.viewport_rows as u64,
         })
     }
 
@@ -1009,10 +1045,11 @@ impl HeadlessServer {
         client_id: u64,
         mut msg: api::ApiRequestMessage,
     ) -> bool {
-        let shifted = self.shift_client_request_rows(client_id, &mut msg);
+        let shifted = self.shift_client_request(client_id, &mut msg);
         let changed = self.dispatch_client_shell_api_request(client_id, msg);
         if let Some(shifted) = shifted {
-            shifted.forward();
+            let viewer_rows = shifted.viewer_rows;
+            shifted.forward(|pane_id| self.viewer_scroll_info(pane_id, viewer_rows));
         }
         changed
     }
@@ -1027,7 +1064,10 @@ impl HeadlessServer {
         }
         let focus_before = self.shell_focus_target(client_id);
         let focused_tabs_before = self.focused_shell_tabs();
-        let method_claims_geometry = Self::shell_endpoint_claims_geometry(&msg.request.method);
+        // A scroll is limited by the pane's height, so it has to claim first.
+        let claims_first = matches!(msg.request.method, api::schema::Method::PaneScroll(_));
+        let method_claims_geometry =
+            !claims_first && Self::shell_endpoint_claims_geometry(&msg.request.method);
         let reconcile = Self::shell_locations_may_need_reconcile(&msg.request.method);
         let all_focus_before = reconcile.then(|| self.shell_focus_targets());
         let navigation_changed =
@@ -1035,6 +1075,10 @@ impl HeadlessServer {
         self.set_default_shell_target_from_client(client_id);
         let popup_before = self.app.state.popup_pane.is_some();
         let popup_owner = self.shell_tab_id_for_client(client_id);
+        let claimed_first = claims_first
+            && !(self.shutting_down || self.host_shutdown_requested())
+            && (self.claim_shell_tab_geometry(client_id, false)
+                || self.resize_shell_tab_if_controller(client_id, false));
         let changed = self.handle_api_request_with_shutdown_check_inner(msg, false, true);
         self.focus_shell_client_on_default_target(client_id);
         if !popup_before && self.app.state.popup_pane.is_some() {
@@ -1073,34 +1117,32 @@ impl HeadlessServer {
                     || self.resize_shell_tab_if_controller(client_id, false));
             if tab_changed {
                 changed |= self.reapply_shell_and_semantic_attach_geometry(false);
-            } else if reconcile {
+            } else if reconcile || method_claims_geometry {
                 changed |= self.restore_unviewed_semantic_attach_geometry();
             }
             changed
         };
-        changed | navigation_changed | geometry_changed
+        changed | navigation_changed | claimed_first | geometry_changed
     }
 }
 
-/// A response on its way back to a client shown a shifted window of a pane.
 struct ShiftedResponse {
     respond_to: std::sync::mpsc::Sender<String>,
     response: std::sync::mpsc::Receiver<String>,
     row_offset: u16,
-    area_height: u16,
+    viewer_rows: u16,
 }
 
 impl ShiftedResponse {
-    /// Row-carrying requests are answered while they're handled. Dropping
-    /// `respond_to` otherwise ends the request with an error, not a hang.
-    fn forward(self) {
+    fn forward(self, scroll: impl FnOnce(&str) -> Option<api::schema::PaneScrollInfo>) {
         if let Ok(response) = self.response.try_recv() {
             let _ = self
                 .respond_to
-                .send(crate::pane::viewport_anchor::unshift_response_rows(
+                .send(crate::pane::viewport_anchor::shift_response(
                     response,
                     self.row_offset,
-                    self.area_height,
+                    self.viewer_rows,
+                    scroll,
                 ));
         }
     }
